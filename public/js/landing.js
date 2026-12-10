@@ -234,6 +234,7 @@ document.addEventListener("DOMContentLoaded", () => {
         // checked type
         case "nsfw":
         case "info":
+        case "meta":
           const checkInput = document.getElementById(key);
           checkInput.checked = config[key];
           break;

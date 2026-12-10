@@ -13,7 +13,7 @@ import {
   upsertContent,
   upsertProviderContent,
 } from "../db/queries.js";
-import { Prefix, UserConfig } from "../lib/manifest.js";
+import { getMetaId, Prefix, UserConfig } from "../lib/manifest.js";
 import { axiosGet } from "../utils/axios.js";
 import { cache, TTL_MS } from "../utils/cache.js";
 import { ASIANTV_ORIGIN } from "../utils/constant.js";
@@ -324,7 +324,7 @@ export class AsiantvScraper extends BaseProvider {
         fallbackUrl: tmdbDetail.thumbnail || sitePoster,
       };
       poster = await getPosterUrl(posterParam, config);
-      if (tmdbDetail.imdbId) id = tmdbDetail.imdbId;
+      if (tmdbDetail.imdbId) id = getMetaId(config, id, tmdbDetail.imdbId);
     }
     await upsertProviderContent({
       id: `${this.name}:${movie.id}`,

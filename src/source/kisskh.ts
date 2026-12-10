@@ -19,7 +19,7 @@ import {
 import { EContent } from "../db/schema/content.js";
 import { StreamInsert } from "../db/schema/stream.js";
 import { SubtitleInsert } from "../db/schema/subtitle.js";
-import { Prefix, UserConfig } from "../lib/manifest.js";
+import { getMetaId, Prefix, UserConfig } from "../lib/manifest.js";
 import ProviderService from "../service/provider/provider-service.js";
 import StreamService from "../service/resource/stream-service.js";
 import SubtitleService from "../service/resource/subtitle-service.js";
@@ -162,7 +162,7 @@ export class KissKHScraperr extends BaseProvider {
     args: CatalogHandlerArgs,
     config: UserConfig,
   ): Promise<MetaPreview[]> {
-    const { id, type, extra } = args;
+    const { type, extra } = args;
     const search = extra.search;
     this.logger.log(`Search | ${search}`);
     if (!search) {
@@ -215,7 +215,11 @@ export class KissKHScraperr extends BaseProvider {
         }
 
         const meta: MetaPreview = {
-          id: `${Prefix.KISSKH}:${kissItem.id}`,
+          id: getMetaId(
+            config,
+            `${Prefix.KISSKH}:${kissItem.id}`,
+            tmdbDetail?.imdbId,
+          ),
           name: kissItem.title,
           type: type,
           background: kissItem.thumbnail,
@@ -244,7 +248,7 @@ export class KissKHScraperr extends BaseProvider {
     const ongoing = 1;
     const completed = 2;
     const holliwood = "4";
-    const [prefix, typeStr, countryName] = id.split(".");
+    const [_prefix, _typeStr, countryName] = id.split(".");
     if (countryName == "US") {
       t = holliwood;
     }
@@ -303,13 +307,10 @@ export class KissKHScraperr extends BaseProvider {
             type,
             fallbackUrl: tmdbDetail.thumbnail || poster,
           };
-          // if (tmdbDetail.tmdbId) {
-          //   id = `${Prefix.TMDB}:${tmdbDetail.tmdbId}`;
-          // }
           if (tmdbDetail.imdbId) {
             posterParam.prefix = Prefix.IMDB;
             posterParam.id = tmdbDetail.imdbId;
-            id = `${tmdbDetail.imdbId}`;
+            id = getMetaId(config, id, tmdbDetail.imdbId);
           }
           poster = await getPosterUrl(posterParam, config);
 

@@ -1,6 +1,7 @@
 # v0.12.0 2026-11-21
 
 - Add: asiantv source for catalog and stream
+- Add: yastream meta toggle (default to use yastream meta)
 
 # v0.11.5 2026-10-21
 

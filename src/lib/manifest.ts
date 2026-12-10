@@ -17,6 +17,7 @@ export interface UserConfig {
   stream: Provider[];
   nsfw: boolean;
   info: boolean;
+  meta: boolean;
   poster: "rpdb" | "erdb" | "xrdb";
   // Secret
   tbKey: string;
@@ -71,6 +72,7 @@ export const defaultConfig: UserConfig = {
   catalogs: defaultCatalogs,
   nsfw: false,
   info: false,
+  meta: true,
   poster: "rpdb",
   tbKey: "",
   mfpUrl: "",
@@ -78,6 +80,14 @@ export const defaultConfig: UserConfig = {
   email: "",
   ip: "",
 };
+
+export function getMetaId(
+  config: UserConfig,
+  providerId: string,
+  imdbId?: string | null,
+) {
+  return config.meta || !imdbId ? providerId : imdbId;
+}
 
 function buildCatalogMap(catalogs: string[] = defaultCatalogs) {
   const manifestCatalogs = catalogs.map((catalogId) => {
@@ -143,18 +153,20 @@ export function buildManifest(config?: UserConfig) {
   const catalogMap = buildCatalogMap(config.catalogs);
   if (config.catalog && config.catalog.length > 0) {
     manifest.resources.push("catalog");
-    const metaResource: FullManifestResource = {
-      name: "meta",
-      types: ["movie", "series"],
-      idPrefixes: [
-        Prefix.IDRAMA,
-        Prefix.KISSKH,
-        Prefix.ONETOUCHTV,
-        Prefix.ASIANTV,
-        // Prefix.MKVDRAMA,
-      ],
-    };
-    manifest.resources.push(metaResource);
+    if (config.meta) {
+      const metaResource: FullManifestResource = {
+        name: "meta",
+        types: ["movie", "series"],
+        idPrefixes: [
+          Prefix.IDRAMA,
+          Prefix.KISSKH,
+          Prefix.ONETOUCHTV,
+          Prefix.ASIANTV,
+          // Prefix.MKVDRAMA,
+        ],
+      };
+      manifest.resources.push(metaResource);
+    }
     config.catalog.forEach((provider) => {
       const catalog = catalogMap[provider.toLowerCase() as Provider];
       if (catalog) {
