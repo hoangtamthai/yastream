@@ -1,5 +1,5 @@
 import { ShortManifestResource } from "@stremio-addon/sdk";
-import { Context, Hono } from "hono";
+import { Hono } from "hono";
 import prometheusClient, {
   clientViews,
   currentVisitors,
@@ -7,58 +7,28 @@ import prometheusClient, {
 } from "../../utils/analytic/prometheus.js";
 import { umami } from "../../utils/analytic/umami.js";
 import { API, STREAMS, SUBTITLES } from "../../utils/constant.js";
-import { ENV } from "../../utils/env.js";
 import { hashMD5 } from "../../utils/crypto.js";
+import { ENV } from "../../utils/env.js";
+import { extractHeaderInfo } from "../../utils/ratelimit/limiter.js";
 
+const VISITOR_TTL_MS = 15 * 60 * 1000;
 const analytics = new Hono();
-const visitors = new Set<string>();
-
-export function extractHeaderInfo(c: Context) {
-  const ip =
-    c.req.header("x-forwarded-for") ||
-    c.req.header("cf-connecting-ip") ||
-    "unknown";
-  const country = c.req.header("cf-ipcountry") || "";
-  const url = c.req.url;
-  const origin = c.req.header("origin") || c.req.header("referer") || "";
-  const userAgent = c.req.header("user-agent") || "";
-  return { ip, country, url, origin, userAgent };
-}
-
-export function getRemainingText(
-  remaining: number,
-  resource: ShortManifestResource,
-) {
-  let minutes = ENV.CATALOG_WINDOW_MINUTES;
-  switch (resource) {
-    case "catalog":
-      minutes = ENV.CATALOG_WINDOW_MINUTES;
-      break;
-    case "meta":
-      minutes = ENV.META_WINDOW_MINUTES;
-      break;
-    case "stream":
-      minutes = ENV.STREAM_WINDOW_MINUTES;
-      break;
-    case "subtitles":
-      minutes = ENV.SUBTITLES_WINDOW_MINUTES;
-      break;
-  }
-  const ratio = remaining / minutes;
-  if (ratio > 0.66) {
-    return "HIGH";
-  } else if (ratio > 0.33) {
-    return "MEDIUM";
-  }
-  return "LOW";
-}
+const visitorTimers = new Map<string, NodeJS.Timeout>();
 
 if (ENV.PROMETHEUS_ENABLED) {
   analytics.get("/metrics", async (c) => {
-    return c.text(await prometheusClient.register.metrics(), 200, {
-      headers: [`Content-Type: ${prometheusClient.register.contentType}`],
-    });
+    c.header("Content-Type", prometheusClient.register.contentType);
+    return c.text(await prometheusClient.register.metrics(), 200);
   });
+}
+
+function classifyResource(url: string): ShortManifestResource | "api" {
+  if (url.includes(`/${API}/`)) return "api";
+  if (url.includes("/catalog")) return "catalog";
+  if (url.includes("/meta")) return "meta";
+  if (url.includes("/stream")) return "stream";
+  if (url.includes("/subtitles")) return "subtitles";
+  return "api";
 }
 
 analytics.on(
@@ -79,29 +49,28 @@ analytics.on(
     const { ip, origin, url, country, userAgent } = extractHeaderInfo(c);
     const key = hashMD5(`${ip}:${userAgent}`);
     const config = c.req.param("configBase64");
-    const hideConfigUrl = url.replace(`/${config}`, "");
-    const resource: ShortManifestResource | "api" = url.includes("/catalog")
-      ? "catalog"
-      : url.includes("/meta")
-        ? "meta"
-        : url.includes("/stream")
-          ? "stream"
-          : url.includes("/subtitles")
-            ? "subtitles"
-            : "api";
-    if (!visitors.has(key)) {
-      umami?.track({ url: hideConfigUrl, ip, country, origin, userAgent });
+    const hideConfigUrl = config ? url.replace(`/${config}`, "") : url;
+    const resource = classifyResource(url);
+
+    const existingTimer = visitorTimers.get(key);
+    if (!existingTimer) {
+      Promise.resolve(
+        umami?.track({ url: hideConfigUrl, ip, country, origin, userAgent }),
+      ).catch(() => {});
+    } else {
+      clearTimeout(existingTimer);
     }
-    visitors.add(key);
-    setTimeout(
-      () => {
-        visitors.delete(key);
-      },
-      15 * 60 * 1000, // 15 minutes
-    );
-    resourceViews?.inc({ resource: resource });
-    currentVisitors?.set(visitors.size);
-    clientViews?.inc({ key });
+
+    const timer = setTimeout(() => {
+      visitorTimers.delete(key);
+      currentVisitors?.set(visitorTimers.size);
+    }, VISITOR_TTL_MS);
+    timer.unref?.();
+    visitorTimers.set(key, timer);
+
+    resourceViews?.inc({ resource });
+    currentVisitors?.set(visitorTimers.size);
+    clientViews?.inc({ resource });
     await next();
   },
 );

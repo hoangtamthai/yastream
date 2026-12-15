@@ -1,6 +1,5 @@
 import { Context } from "hono";
-import { REDIRECT } from "../../api/controller/redirect-api.js";
-import { UserConfig } from "../../lib/manifest.js";
+import { encodeConfig, UserConfig } from "../../lib/manifest.js";
 import { getTorboxStreamUrl } from "../../source/debrid/torbox.js";
 import {
   filterPixeldrainUrls,
@@ -8,16 +7,12 @@ import {
 } from "../../source/hoster/pixeldrain.js";
 import { getOuoFinalUrl } from "../../source/web/ouo.js";
 import { getUrlsFromViewcrate } from "../../source/web/viewcrate.js";
-import { API } from "../../utils/constant.js";
+import { API, REDIRECT } from "../../utils/constant.js";
 import { getOrigin } from "../../utils/domain.js";
 
 class RedirectService {
-  static getRedirectApiUrl(args: string) {
-    return `${getOrigin()}/${API}/${REDIRECT}/${args}`;
-  }
-
   static getHosterRedirectApiUrl(url: string, config: UserConfig) {
-    const config64 = btoa(JSON.stringify(config));
+    const config64 = encodeConfig(config);
     return `${getOrigin()}/${API}/${config64}/${REDIRECT}/${encodeURIComponent(url)}`;
   }
 
@@ -28,18 +23,22 @@ class RedirectService {
   ) {
     const torboxStreamUrl = await getTorboxStreamUrl(url, config);
     if (!torboxStreamUrl) return c.text("Not found torbox stream url", 404);
-    return c.redirect(torboxStreamUrl, 301);
+    return c.redirect(torboxStreamUrl, 302);
   }
 
   static async resolveRedirectUrl(url: string, c: Context, episode: string) {
+    const epIndex = parseInt(episode, 10) - 1;
+    if (!Number.isInteger(epIndex) || epIndex < 0) {
+      return c.text("Invalid episode", 400);
+    }
     const viewcrateLink = await getOuoFinalUrl(url);
     if (!viewcrateLink) return c.text("Not found viewcrate link", 404);
     const urls = await getUrlsFromViewcrate(viewcrateLink);
-    const pixeldrainUrls = await filterPixeldrainUrls(urls);
-    const pixeldrainUrl = pixeldrainUrls[parseInt(episode) - 1];
+    const pixeldrainUrls = filterPixeldrainUrls(urls);
+    const pixeldrainUrl = pixeldrainUrls[epIndex];
     if (!pixeldrainUrl) return c.text("Not found pixeldrain link", 404);
     const streamUrl = getPixeldrainDownloadUrl(pixeldrainUrl);
-    return c.redirect(streamUrl, 301);
+    return c.redirect(streamUrl, 302);
   }
 }
 

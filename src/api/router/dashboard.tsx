@@ -45,24 +45,6 @@ function MetricBadge({
   );
 }
 
-function ProgressBar({ value, max }: { value: number; max: number }) {
-  const percent = Math.min((value / max) * 100, 100);
-  const color =
-    percent > 80
-      ? "bg-red-500"
-      : percent > 60
-        ? "bg-yellow-500"
-        : "bg-green-500";
-  return (
-    <div class="w-full bg-secondary-background rounded-full h-2 overflow-hidden">
-      <div
-        class={`h-full ${color} transition-all duration-500`}
-        style={{ width: `${percent}%` }}
-      ></div>
-    </div>
-  );
-}
-
 function SectionHeader({
   title,
   subtitle,
@@ -95,6 +77,7 @@ dashboard.use(
   }),
 );
 dashboard.get("/", async (c) => {
+  c.header("Cache-Control", "no-store");
   const DEBUG_KEY = ENV.DEBUG_KEY;
   const userKey = c.req.query("key");
 
@@ -108,21 +91,16 @@ dashboard.get("/", async (c) => {
   }
 
   const data = cache.getCacheStats();
-
-  const totalContent = await ProviderService.getTotalProviderContent();
-  const totalStreams = await StreamService.getTotalStreams();
-  const totalSubtitles = await SubtitleService.getTotalSubtitles();
+  const [totalContent, totalStreams, totalSubtitles] = await Promise.all([
+    ProviderService.getTotalProviderContent(),
+    StreamService.getTotalStreams(),
+    SubtitleService.getTotalSubtitles(),
+  ]);
 
   const metrics = getKisskhMetrics();
   const metricsEntries = Array.from(metrics.entries());
-  const totalSuccess = Array.from(metrics.values()).reduce(
-    (sum, m) => sum + m.success,
-    0,
-  );
-  const totalFail = Array.from(metrics.values()).reduce(
-    (sum, m) => sum + m.fail,
-    0,
-  );
+  const totalSuccess = metricsEntries.reduce((sum, [, m]) => sum + m.success, 0);
+  const totalFail = metricsEntries.reduce((sum, [, m]) => sum + m.fail, 0);
 
   return c.html(
     <html>
@@ -134,9 +112,6 @@ dashboard.get("/", async (c) => {
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
         <title>yastream dashboard</title>
         <style>{`
-          :root {
-            --rounded-[10px]: 10px;
-          }
           @keyframes fadeIn {
             from { opacity: 0; transform: translateY(10px); }
             to { opacity: 1; transform: translateY(0); }

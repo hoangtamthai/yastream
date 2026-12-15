@@ -15,8 +15,7 @@ export async function streamApiHandler(c: Context) {
       return c.text("No streams found", 404);
     }
     const playlist = toAbsoluteM3u8(stream.url, stream.playlist);
-    stream.playlist = playlist;
-    return c.text(stream.playlist, 200, {
+    return c.text(playlist, 200, {
       "Content-Type": "application/vnd.apple.mpegurl",
       "Access-Control-Allow-Origin": "*",
       "Cache-Control": `max-age=${TTL_SECS.stream}, public`,

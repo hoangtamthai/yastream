@@ -6,10 +6,12 @@ import {
   ManifestCatalog,
   ManifestExtra,
 } from "@stremio-addon/sdk";
-// @ts-ignore - JSON import for package.json
 import pkg from "../../package.json" with { type: "json" };
 import { Provider } from "../source/provider.js";
 import { getOrigin } from "../utils/domain.js";
+import { formatError, Logger } from "../utils/logger.js";
+
+const logger = new Logger("CONFIG");
 
 export interface UserConfig {
   catalogs: string[];
@@ -36,10 +38,11 @@ export enum Prefix {
   KISSKH = "kisskh",
   ONETOUCHTV = "onetouchtv",
   ASIANTV = "asiantv",
+  KISSBAE = "kissbae",
   MKVDRAMA = "mkvdrama",
 }
 
-export const defaultCatalogs = [
+const defaultCatalogs = [
   `${Prefix.IDRAMA}.series.iDrama`,
   `${Prefix.IDRAMA}.series.Search`,
 
@@ -50,24 +53,22 @@ export const defaultCatalogs = [
   `${Prefix.ONETOUCHTV}.series.Korean`,
   `${Prefix.ONETOUCHTV}.series.Search`,
 
+  `${Prefix.ASIANTV}.series.Korean`,
   `${Prefix.ASIANTV}.series.Search`,
+  `${Prefix.ASIANTV}.movie.Search`,
 
-  // `${Prefix.MKVDRAMA}.series.Korean`,
-  // `${Prefix.MKVDRAMA}.series.Search`,
+  `${Prefix.KISSBAE}.series.Korean`,
+  `${Prefix.KISSBAE}.series.Search`,
+  `${Prefix.KISSBAE}.movie.Search`,
 ];
 
 export const defaultConfig: UserConfig = {
-  catalog: [
-    Provider.KISSKH,
-    Provider.ONETOUCHTV,
-    Provider.ASIANTV,
-    // Provider.MKVDRAMA
-  ],
+  catalog: [Provider.KISSKH, Provider.ONETOUCHTV],
   stream: [
     Provider.KISSKH,
     Provider.ONETOUCHTV,
     Provider.ASIANTV,
-    // Provider.MKVDRAMA
+    Provider.KISSBAE,
   ],
   catalogs: defaultCatalogs,
   nsfw: false,
@@ -80,6 +81,44 @@ export const defaultConfig: UserConfig = {
   email: "",
   ip: "",
 };
+
+export function cloneDefaultConfig(): UserConfig {
+  return {
+    ...defaultConfig,
+    catalog: [...defaultConfig.catalog],
+    stream: [...defaultConfig.stream],
+    catalogs: [...defaultConfig.catalogs],
+  };
+}
+
+export function encodeConfig(config: UserConfig): string {
+  return Buffer.from(JSON.stringify(config), "utf-8").toString("base64");
+}
+
+export function decodeConfig(configBase64: string): UserConfig {
+  try {
+    const decoded = Buffer.from(configBase64, "base64").toString("utf-8");
+    logger.debug(`Config | ${decoded}`);
+    const parsed = JSON.parse(decoded) as Partial<UserConfig>;
+    const base = cloneDefaultConfig();
+    const config: UserConfig = {
+      ...base,
+      ...parsed,
+      catalog: Array.isArray(parsed.catalog)
+        ? parsed.catalog.map((id) => id.toLowerCase() as Provider)
+        : base.catalog,
+      stream: Array.isArray(parsed.stream)
+        ? parsed.stream.map((id) => id.toLowerCase() as Provider)
+        : base.stream,
+      catalogs: Array.isArray(parsed.catalogs) ? parsed.catalogs : base.catalogs,
+      meta: parsed.meta ?? base.meta,
+    };
+    return config;
+  } catch (error) {
+    logger.warn(`Invalid config base64 | ${formatError(error)}`);
+    return cloneDefaultConfig();
+  }
+}
 
 export function getMetaId(
   config: UserConfig,
@@ -103,15 +142,14 @@ function buildCatalogMap(catalogs: string[] = defaultCatalogs) {
       id: catalogId,
       type: type as ContentType,
       name: `[${pkg.name}] ${prefix} ${name}`,
-      extra: extra,
+      extra,
     };
     return manifestCatalog;
   });
-  const catalogMap = Object.groupBy(
+  return Object.groupBy(
     manifestCatalogs,
     (item) => (item.id.split(".")[0] || item.id) as Provider,
   );
-  return catalogMap;
 }
 
 const baseManifest: Manifest = {
@@ -129,7 +167,7 @@ const baseManifest: Manifest = {
     Prefix.KISSKH,
     Prefix.ONETOUCHTV,
     Prefix.ASIANTV,
-    // Prefix.MKVDRAMA,
+    Prefix.KISSBAE,
   ],
   types: ["movie", "series"],
   name: pkg.name,
@@ -145,15 +183,16 @@ const baseManifest: Manifest = {
 let defaultManifest: Manifest | null = null;
 export function buildManifest(config?: UserConfig) {
   if (!config && defaultManifest) return defaultManifest;
-  config = config || defaultConfig;
-  const config64 = btoa(JSON.stringify(config));
-  const manifest = { ...baseManifest };
-  manifest.resources = [...baseManifest.resources];
-  manifest.catalogs = [...baseManifest.catalogs];
-  const catalogMap = buildCatalogMap(config.catalogs);
-  if (config.catalog && config.catalog.length > 0) {
+  const resolvedConfig = config || defaultConfig;
+  const manifest: Manifest = {
+    ...baseManifest,
+    resources: [...baseManifest.resources],
+    catalogs: [...baseManifest.catalogs],
+  };
+  const catalogMap = buildCatalogMap(resolvedConfig.catalogs);
+  if (resolvedConfig.catalog && resolvedConfig.catalog.length > 0) {
     manifest.resources.push("catalog");
-    if (config.meta) {
+    if (resolvedConfig.meta) {
       const metaResource: FullManifestResource = {
         name: "meta",
         types: ["movie", "series"],
@@ -162,12 +201,12 @@ export function buildManifest(config?: UserConfig) {
           Prefix.KISSKH,
           Prefix.ONETOUCHTV,
           Prefix.ASIANTV,
-          // Prefix.MKVDRAMA,
+          Prefix.KISSBAE,
         ],
       };
       manifest.resources.push(metaResource);
     }
-    config.catalog.forEach((provider) => {
+    resolvedConfig.catalog.forEach((provider) => {
       const catalog = catalogMap[provider.toLowerCase() as Provider];
       if (catalog) {
         manifest.catalogs.push(...catalog);
@@ -175,15 +214,17 @@ export function buildManifest(config?: UserConfig) {
     });
   }
 
-  if (config.stream && config.stream.length > 0) {
+  if (resolvedConfig.stream && resolvedConfig.stream.length > 0) {
     manifest.resources.push("stream");
     manifest.resources.push("subtitles");
   }
 
-  if (config === defaultConfig) {
+  if (resolvedConfig === defaultConfig) {
     defaultManifest = structuredClone(manifest);
     return defaultManifest;
   }
-  manifest.config = [{ key: "config", type: "text", default: config64 }];
+  manifest.config = [
+    { key: "config", type: "text", default: encodeConfig(resolvedConfig) },
+  ];
   return manifest;
 }

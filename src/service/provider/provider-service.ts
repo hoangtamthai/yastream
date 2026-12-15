@@ -1,90 +1,102 @@
-import { ContentType } from "@stremio-addon/sdk";
+import { ContentType, MetaDetail } from "@stremio-addon/sdk";
 import { uuidv7 } from "uuidv7";
 import {
   getContentByTmdb,
   getContentJoinProviderById,
   getCountProviderContent,
-  getProviderContentsById as getMatchContentProvider,
-  getProviderContentById,
+  getProviderContentsById,
   upsertContent,
   upsertProviderContent,
 } from "../../db/queries.js";
-import { Prefix } from "../../lib/manifest.js";
+import { extractCount } from "../../db/query/helpers.js";
+import { getMetaId, Prefix, UserConfig } from "../../lib/manifest.js";
 import { ContentDetail, ContentId } from "../../source/meta.js";
+import { getPosterUrl, PosterParam } from "../../source/poster/poster.js";
 import { Provider } from "../../source/provider.js";
 import { tmdb } from "../../source/tmdb.js";
 import { TTL_MS } from "../../utils/cache.js";
 import { extractTitle } from "../../utils/format.js";
 
-class ProviderService {
-  static async getProviderContent(id: string) {
-    return getProviderContentById(id);
-  }
+export interface CatalogPreviewInput {
+  provider: Provider;
+  externalId: string;
+  prefix: Prefix;
+  title: string;
+  type: ContentType;
+  sitePoster: string;
+  year?: number;
+  tmdbDetail?: ContentDetail | null;
+  tmdbIdOverride?: string;
+  saveToDb?: boolean;
+  isNsfw?: boolean;
+  nsfwThumbnail?: string;
+  includeBackground?: boolean;
+}
 
+type ProviderIdKey =
+  | "kisskhId"
+  | "onetouchtvId"
+  | "asiantvId"
+  | "kissbaeId"
+  | "mkvdramaId";
+
+const PROVIDER_ID_MAPPINGS: ReadonlyArray<{
+  provider: Provider;
+  prefix: Prefix;
+  key: ProviderIdKey;
+}> = [
+  { provider: Provider.KISSKH, prefix: Prefix.KISSKH, key: "kisskhId" },
+  {
+    provider: Provider.ONETOUCHTV,
+    prefix: Prefix.ONETOUCHTV,
+    key: "onetouchtvId",
+  },
+  { provider: Provider.ASIANTV, prefix: Prefix.ASIANTV, key: "asiantvId" },
+  { provider: Provider.KISSBAE, prefix: Prefix.KISSBAE, key: "kissbaeId" },
+  { provider: Provider.MKVDRAMA, prefix: Prefix.MKVDRAMA, key: "mkvdramaId" },
+];
+
+const PROVIDER_TO_KEY = new Map<Provider, ProviderIdKey>(
+  PROVIDER_ID_MAPPINGS.map(({ provider, key }) => [provider, key]),
+);
+
+function hasProviderContents<T extends { providerContent?: unknown[] }>(
+  record: T | null | undefined,
+): record is T & { providerContent: NonNullable<T["providerContent"]> } {
+  return Boolean(record && record.providerContent && record.providerContent.length > 0);
+}
+
+class ProviderService {
   static async getTotalProviderContent() {
-    const count = await getCountProviderContent();
-    if (!count) return 0;
-    const total = Number(count?.[0]?.count ?? 0);
-    return total;
+    return extractCount(await getCountProviderContent());
   }
 
   static async getSameProviderContent(id: string) {
-    const dbContentAndProvider = await getMatchContentProvider(id);
-    const providerContents = dbContentAndProvider?.providerContent;
-    if (
-      dbContentAndProvider &&
-      providerContents &&
-      providerContents.length > 0
-    ) {
-      return dbContentAndProvider;
-    }
-    return null;
+    const record = await getProviderContentsById(id);
+    return hasProviderContents(record) ? record : null;
   }
 
   static async getContentAndProvider(type: ContentType, contentId: ContentId) {
-    const { imdbId, tmdbId, tvdbId, kisskhId, onetouchtvId, asiantvId } =
-      contentId;
-    const hasMetaId = imdbId || tmdbId || tvdbId;
-    if (hasMetaId) {
-      const dbContentAndProvider = await getContentJoinProviderById(
+    const { imdbId, tmdbId, tvdbId } = contentId;
+    if (imdbId || tmdbId || tvdbId) {
+      const record = await getContentJoinProviderById(
         type,
         imdbId,
         tmdbId,
         tvdbId,
       );
-      const providerContents = dbContentAndProvider?.providerContent;
-      if (
-        dbContentAndProvider &&
-        providerContents &&
-        providerContents.length > 0
-      ) {
-        return dbContentAndProvider;
-      }
+      if (hasProviderContents(record)) return record;
     }
-    const hasProviderId = kisskhId || onetouchtvId || asiantvId;
-    if (hasProviderId) {
-      let id: string | null = null;
-      if (kisskhId) {
-        id = `${Prefix.KISSKH}:${kisskhId}`;
-      }
-      if (onetouchtvId) {
-        id = `${Prefix.ONETOUCHTV}:${onetouchtvId}`;
-      }
-      if (asiantvId) {
-        id = `${Prefix.ASIANTV}:${asiantvId}`;
-      }
-      if (!id) return null;
-      const dbContentAndProvider =
-        await ProviderService.getSameProviderContent(id);
-      const providerContents = dbContentAndProvider?.providerContent;
-      if (
-        dbContentAndProvider &&
-        providerContents &&
-        providerContents.length > 0
-      ) {
-        return dbContentAndProvider;
-      }
+
+    for (const { prefix, key } of PROVIDER_ID_MAPPINGS) {
+      const externalId = contentId[key];
+      if (!externalId) continue;
+      const record = await ProviderService.getSameProviderContent(
+        `${prefix}:${externalId}`,
+      );
+      if (record) return record;
     }
+
     return null;
   }
 
@@ -92,122 +104,178 @@ class ProviderService {
     type: ContentType,
     contentId: ContentId,
     season: number,
-  ) {
-    let dbContent: ContentDetail | null = null;
-    const {
-      imdbId,
-      tmdbId,
-      tvdbId,
-      kisskhId,
-      onetouchtvId,
-      asiantvId,
-      mkvdramaId,
-    } = contentId;
-    const id: string | undefined =
+  ): Promise<ContentDetail | null> {
+    const { imdbId, tmdbId, tvdbId } = contentId;
+    const id =
       imdbId ??
       tmdbId?.toString() ??
       tvdbId?.toString() ??
-      kisskhId ??
-      onetouchtvId ??
-      asiantvId ??
-      mkvdramaId;
+      PROVIDER_ID_MAPPINGS.map(({ key }) => contentId[key]).find(Boolean);
     if (!id) return null;
+
     const dbContentAndProvider = await ProviderService.getContentAndProvider(
       type,
       contentId,
     );
     if (!dbContentAndProvider) return null;
+
     const dbProviderContent = dbContentAndProvider.providerContent;
-    dbContent = {
-      id: id,
+    const dbContent: ContentDetail = {
+      id,
       title: dbContentAndProvider.title,
       year: dbContentAndProvider.year,
-      type: type,
+      type,
     };
-    if (imdbId) dbContent.imdbId = imdbId;
-    if (tmdbId) dbContent.tmdbId = tmdbId;
-    if (tvdbId) dbContent.tvdbId = tvdbId;
-    if (dbContentAndProvider.imdbId)
-      dbContent.imdbId = dbContentAndProvider.imdbId;
-    if (dbContentAndProvider.tmdbId)
-      dbContent.tmdbId = parseInt(dbContentAndProvider.tmdbId);
-    if (dbContentAndProvider.tvdbId)
-      dbContent.tvdbId = parseInt(dbContentAndProvider.tvdbId);
 
-    // Set season from the correct provider
-    if (kisskhId) {
-      dbContent.kisskhId = kisskhId;
-      const provider = dbProviderContent.find((providerContent) => {
-        return providerContent.externalId === kisskhId;
-      });
-      if (provider) {
-        const extractedTitle = extractTitle(provider.title);
-        season = extractedTitle.season ?? 1;
+    const resolvedImdbId = dbContentAndProvider.imdbId ?? imdbId;
+    const resolvedTmdbId = dbContentAndProvider.tmdbId
+      ? parseInt(dbContentAndProvider.tmdbId, 10)
+      : tmdbId;
+    const resolvedTvdbId = dbContentAndProvider.tvdbId
+      ? parseInt(dbContentAndProvider.tvdbId, 10)
+      : tvdbId;
+
+    if (resolvedImdbId) dbContent.imdbId = resolvedImdbId;
+    if (resolvedTmdbId !== undefined && Number.isFinite(resolvedTmdbId)) {
+      dbContent.tmdbId = resolvedTmdbId;
+    }
+    if (resolvedTvdbId !== undefined && Number.isFinite(resolvedTvdbId)) {
+      dbContent.tvdbId = resolvedTvdbId;
+    }
+
+    // Preserve explicit caller season unless a matched provider title specifies an explicit season
+    let targetSeason = season;
+    for (const { provider, key } of PROVIDER_ID_MAPPINGS) {
+      const externalId = contentId[key];
+      if (!externalId) continue;
+      dbContent[key] = externalId;
+      const matched = dbProviderContent.find(
+        (pc) => pc.provider === provider && pc.externalId === externalId,
+      );
+      if (matched) {
+        const extracted = extractTitle(matched.title);
+        if (extracted.season !== undefined) {
+          targetSeason = extracted.season;
+        }
       }
     }
-    if (onetouchtvId) {
-      dbContent.onetouchtvId = onetouchtvId;
-      const provider = dbProviderContent.find((providerContent) => {
-        return providerContent.externalId === onetouchtvId;
-      });
-      if (provider) {
-        const extractedTitle = extractTitle(provider.title);
-        season = extractedTitle.season ?? 1;
+
+    for (const pc of dbProviderContent) {
+      const key = PROVIDER_TO_KEY.get(pc.provider as Provider);
+      if (!key || dbContent[key]) continue;
+      const extractedSeason = extractTitle(pc.title).season ?? 1;
+      if (extractedSeason === targetSeason) {
+        dbContent[key] = pc.externalId;
       }
     }
-    if (asiantvId) {
-      dbContent.asiantvId = asiantvId;
-      const provider = dbProviderContent.find((providerContent) => {
-        return providerContent.externalId === asiantvId;
-      });
-      if (provider) {
-        const extractedTitle = extractTitle(provider.title);
-        season = extractedTitle.season ?? 1;
-      }
-    }
-    if (mkvdramaId) {
-      dbContent.mkvdramaId = mkvdramaId;
-      const provider = dbProviderContent.find((providerContent) => {
-        return providerContent.externalId === mkvdramaId;
-      });
-      if (provider) {
-        const extractedTitle = extractTitle(provider.title);
-        season = extractedTitle.season ?? 1;
-      }
-    }
-    dbProviderContent.forEach((providerContent) => {
-      const extractedTitle = extractTitle(providerContent.title);
-      const extractedSeason = extractedTitle.season ?? 1;
-      switch (providerContent.provider) {
-        case Provider.KISSKH:
-          if (!kisskhId && extractedSeason === season) {
-            dbContent.kisskhId = providerContent.externalId;
-            dbContent.title = providerContent.title;
-          }
-          break;
-        case Provider.ONETOUCHTV:
-          if (!onetouchtvId && extractedSeason === season) {
-            dbContent.onetouchtvId = providerContent.externalId;
-            dbContent.title = providerContent.title;
-          }
-          break;
-        case Provider.ASIANTV:
-          if (!asiantvId && extractedSeason === season) {
-            dbContent.asiantvId = providerContent.externalId;
-            dbContent.title = providerContent.title;
-          }
-          break;
-        case Provider.MKVDRAMA:
-          if (!mkvdramaId && extractedSeason === season) {
-            dbContent.mkvdramaId = providerContent.externalId;
-            dbContent.title = providerContent.title;
-          }
-          break;
-        default:
-          break;
-      }
-    });
+
     return dbContent;
+  }
+
+  /**
+   * Look up existing content by TMDB ID or insert a new content row and return its content ID.
+   */
+  static async saveContentByTmdb(
+    detail: ContentDetail,
+    type: ContentType,
+  ): Promise<string | null> {
+    const tmdbId = detail.tmdbId?.toString() || detail.id;
+    if (!tmdbId) return null;
+    const existing = await getContentByTmdb(tmdbId, type);
+    if (existing) return existing.id;
+    const contentId = uuidv7();
+    await upsertContent(contentId, detail, TTL_MS.content);
+    return contentId;
+  }
+
+  /**
+   * Shared catalog item enrichment: resolves poster via TMDB/RPDB/ERDB/XRDB,
+   * optionally persists content + provider_content to DB, applies NSFW mask,
+   * and builds a Stremio MetaDetail preview.
+   */
+  static async buildCatalogPreview(
+    input: CatalogPreviewInput,
+    config: UserConfig,
+  ): Promise<MetaDetail> {
+    const {
+      provider,
+      externalId,
+      prefix,
+      title,
+      type,
+      sitePoster,
+      year,
+      tmdbDetail,
+      tmdbIdOverride,
+      saveToDb = true,
+      isNsfw = false,
+      nsfwThumbnail,
+      includeBackground = false,
+    } = input;
+
+    const providerContentId = `${prefix}:${externalId}`;
+    let id = providerContentId;
+    let poster = sitePoster;
+    let contentId: string | null = null;
+
+    if (tmdbDetail) {
+      const resolvedTmdbId =
+        tmdbIdOverride ?? tmdbDetail.tmdbId?.toString() ?? tmdbDetail.id;
+      const metaId = tmdbDetail.imdbId ?? resolvedTmdbId;
+      if (metaId) {
+        const posterParam: PosterParam = {
+          prefix: tmdbDetail.imdbId ? Prefix.IMDB : Prefix.TMDB,
+          id: metaId,
+          type,
+          fallbackUrl: tmdbDetail.thumbnail || sitePoster,
+        };
+        poster = await getPosterUrl(posterParam, config);
+        if (tmdbDetail.imdbId) {
+          id = getMetaId(config, providerContentId, tmdbDetail.imdbId);
+        }
+      }
+      if (saveToDb) {
+        contentId = await ProviderService.saveContentByTmdb(
+          tmdbIdOverride ? { ...tmdbDetail, id: tmdbIdOverride } : tmdbDetail,
+          type,
+        );
+      }
+    }
+
+    if (saveToDb) {
+      const resolvedYear =
+        year && Number.isFinite(year)
+          ? year
+          : tmdbDetail?.year && Number.isFinite(tmdbDetail.year)
+            ? tmdbDetail.year
+            : new Date().getFullYear();
+      await upsertProviderContent({
+        id: `${provider}:${externalId}`,
+        contentId,
+        title,
+        ttl: TTL_MS.provider,
+        provider,
+        externalId,
+        image: sitePoster || null,
+        year: resolvedYear,
+        type,
+      });
+    }
+
+    if (!config.nsfw && isNsfw && nsfwThumbnail) {
+      poster = nsfwThumbnail;
+    }
+
+    const meta: MetaDetail = { id, type, name: title, poster };
+    if (includeBackground) {
+      meta.background = sitePoster;
+    }
+    if (type === "movie") {
+      meta.behaviorHints = {
+        defaultVideoId: `${providerContentId}:1:1`,
+      };
+    }
+    return meta;
   }
 
   static async syncContentAndProvider(
@@ -215,38 +283,31 @@ class ProviderService {
     id: string,
     provider: Provider,
   ) {
-    const title = content.title;
-    const tmdbDetail = await tmdb.searchDetail(content.title, content.type);
-    const image = content.thumbnail ?? tmdbDetail?.thumbnail;
-    const providerContentId = `${provider}:${id}`;
+    const tmdbDetail = await tmdb.searchDetail(
+      content.title,
+      content.type,
+      content.year,
+    );
     if (!tmdbDetail) return;
-    const oldContent = await getContentByTmdb(tmdbDetail.id, content.type);
-    let contentId = uuidv7();
-    if (oldContent) {
-      contentId = oldContent.id;
-    } else {
-      await upsertContent(contentId, tmdbDetail, TTL_MS.content);
-    }
-    const providerContent = await getProviderContentById(providerContentId);
-    if (providerContent) {
-      await upsertProviderContent({
-        ...providerContent,
-        contentId: contentId,
-        title: title,
-      });
-    } else {
-      await upsertProviderContent({
-        id: providerContentId,
-        contentId: contentId,
-        title: title,
-        ttl: null,
-        provider: provider,
-        externalId: id.toString(),
-        image: image,
-        year: content.year,
-        type: content.type,
-      });
-    }
+
+    const contentId = await ProviderService.saveContentByTmdb(
+      tmdbDetail,
+      content.type,
+    );
+    if (!contentId) return;
+
+    const image = content.thumbnail ?? tmdbDetail.thumbnail ?? null;
+    await upsertProviderContent({
+      id: `${provider}:${id}`,
+      contentId,
+      title: content.title,
+      ttl: null,
+      provider,
+      externalId: id.toString(),
+      image,
+      year: content.year,
+      type: content.type,
+    });
   }
 }
 

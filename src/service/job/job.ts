@@ -6,6 +6,7 @@ import {
   insertJobs,
   upsertJobs,
 } from "../../db/query/job.js";
+import { extractCount } from "../../db/query/helpers.js";
 import { EJob, EJobInsert, JOB_STATUS, JOB_TYPE } from "../../db/schema/job.js";
 import { ContentDetail } from "../../source/meta.js";
 import { ENV } from "../../utils/env.js";
@@ -27,6 +28,7 @@ export interface MkvdramaJobRunner {
 }
 
 let mkvdramaRunner: MkvdramaJobRunner | undefined;
+let activeCronJob: CronJob | null = null;
 
 export function registerMkvdramaJobRunner(runner: MkvdramaJobRunner) {
   mkvdramaRunner = runner;
@@ -39,90 +41,94 @@ export async function addJob(job: EJobInsert) {
   await insertJobs([job]);
 }
 
-export function upsertJob(job: EJobInsert) {
-  upsertJobs([job]);
+export async function addJobs(jobs: EJobInsert[]) {
+  if (jobs.length === 0) return;
+  logger.log(`Add ${jobs.length} jobs`);
+  await insertJobs(jobs);
 }
 
 export function startCronJob() {
-  if (!ENV.JOB_ENABLED) return;
+  if (!ENV.JOB_ENABLED || activeCronJob) return;
   const CRON = ENV.JOB_CRON;
   logger.log(`Starting cron job ${CRON}`);
-  const cronJob = new CronJob(
+  activeCronJob = new CronJob(
     CRON,
-    () => runCronJob(),
-    null, // onComplete
+    () => {
+      runCronJob().catch((err) => {
+        handleError(err, logger, "Cron job tick failed");
+      });
+    },
+    null,
     false,
     "Europe/Berlin",
   );
-  cronJob.start();
+  activeCronJob.start();
+}
+
+export function stopCronJob() {
+  if (!activeCronJob) return;
+  activeCronJob.stop();
+  activeCronJob = null;
 }
 
 const jobMap = new Map<string, EJob>();
 
+function appendJobError(rawData: string, message: string): string {
+  try {
+    const parsed = JSON.parse(rawData);
+    if (parsed && typeof parsed === "object") {
+      return JSON.stringify({ ...parsed, error: message });
+    }
+  } catch {
+    // Fall through if stored data is malformed JSON
+  }
+  return JSON.stringify({ rawData, error: message });
+}
+
+async function executeJob(job: EJob): Promise<void> {
+  if (!mkvdramaRunner) {
+    throw new Error("MKVDrama job runner is not registered");
+  }
+  switch (job.type) {
+    case JOB_TYPE.MKVDRAMA_STREAM:
+      await mkvdramaRunner.runMkvdramaStream(job);
+      return;
+    case JOB_TYPE.MKVDRAMA_SCRAPE:
+      await mkvdramaRunner.runMkvdramaScrape(job);
+      return;
+    default:
+      throw new Error(`Unsupported job type: ${String(job.type)}`);
+  }
+}
+
 async function runCronJob() {
   const job = await getFirstJob();
-  if (!job) return;
-  if (jobMap.has(job.id)) return;
+  if (!job || jobMap.has(job.id)) return;
   jobMap.set(job.id, job);
 
   const start = Date.now();
-  switch (job.type) {
-    case JOB_TYPE.MKVDRAMA_STREAM:
-      try {
-        logger.log(`Running ${job.id}`);
-        if (!mkvdramaRunner)
-          throw new Error("MKVDrama job runner is not registered");
-        await mkvdramaRunner.runMkvdramaStream(job);
-      } catch (error: any) {
-        handleError(error, logger, `Failed to run ${job.id}`);
-        const data = JSON.parse(job.data);
-        data.error = error.message;
-        job.data = JSON.stringify(data);
-        upsertJob({ ...job, status: JOB_STATUS.FAILED });
-        ntfy("yastream job failed", `${job.id}`, "low");
-        jobMap.delete(job.id);
-        break;
-      }
-      job.status = JOB_STATUS.DONE;
-      upsertJob(job);
-      jobMap.delete(job.id);
-      break;
-    case JOB_TYPE.MKVDRAMA_SCRAPE:
-      try {
-        logger.log(`Running ${job.id}`);
-        if (!mkvdramaRunner)
-          throw new Error("MKVDrama job runner is not registered");
-        await mkvdramaRunner.runMkvdramaScrape(job);
-      } catch (error: any) {
-        handleError(error, logger, `Failed to run ${job.id}`);
-        const data = JSON.parse(job.data);
-        data.error = error.message;
-        job.data = JSON.stringify(data);
-        upsertJob({ ...job, status: JOB_STATUS.FAILED });
-        ntfy("yastream job failed", `${job.id}`, "low");
-        jobMap.delete(job.id);
-        break;
-      }
-      job.status = JOB_STATUS.DONE;
-      upsertJob(job);
-      jobMap.delete(job.id);
-      break;
-    default:
-      break;
+  try {
+    logger.log(`Running ${job.id}`);
+    await executeJob(job);
+    await upsertJobs([{ ...job, status: JOB_STATUS.DONE }]);
+  } catch (error: unknown) {
+    const err = handleError(error, logger, `Failed to run ${job.id}`);
+    const updatedData = appendJobError(job.data, err.message);
+    await upsertJobs([
+      { ...job, data: updatedData, status: JOB_STATUS.FAILED },
+    ]);
+    await ntfy("yastream job failed", `${job.id}`, "low");
+  } finally {
+    jobMap.delete(job.id);
+    logger.log(`${job.id} took ${Date.now() - start}ms`);
   }
-  const end = Date.now();
-  logger.log(`${job.id} took ${end - start}ms`);
 }
 
 export async function getJobQueue() {
-  const count = await countJob();
-  if (!count) return { total: 0, wait: 0 };
-  const total = Number(count[0]?.count ?? 0);
+  const total = extractCount(await countJob());
   return { total, wait: Math.ceil(total * 0.5) };
 }
 
 export async function getJob(id: string) {
-  const job = await getJobById(id);
-  if (!job) return null;
-  return job;
+  return (await getJobById(id)) ?? null;
 }

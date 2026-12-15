@@ -6,6 +6,7 @@ import {
   getSubtitlesJoinProvider,
   upsertSubtitles,
 } from "../../db/queries.js";
+import { extractCount } from "../../db/query/helpers.js";
 import { SubtitleInsert } from "../../db/schema/subtitle.js";
 import { cache, TTL_MS } from "../../utils/cache.js";
 import { API, SUBTITLES } from "../../utils/constant.js";
@@ -13,50 +14,50 @@ import { getOrigin } from "../../utils/domain.js";
 
 class SubtitleService {
   static async getSubtitle(id: string) {
+    const cacheKey = `subtitle:service:${id}`;
+    const cached = cache.get(cacheKey);
+    if (cached) return cached;
+
     const subtitle = await getSubtitle(id);
     if (!subtitle) return undefined;
-    const cacheKey = `subtitle:service:${subtitle.id}`;
-    const cacheResult = await cache.get(cacheKey);
-    if (cacheResult) return cacheResult;
+    cache.set(cacheKey, subtitle, TTL_MS.stream);
     return subtitle;
   }
 
-  // Select only subtitles that are not expired
+  /**
+   * Select only subtitles that are not expired.
+   */
   static async getSubtitlesFromDb(
-    id: string,
+    providerContentId: string,
     season: number,
     episode: number,
     checkTTL = true,
   ): Promise<Subtitle[]> {
-    const subtitlesAndProvider = await getSubtitlesJoinProvider(
-      id,
+    const rows = await getSubtitlesJoinProvider(
+      providerContentId,
       season ?? 1,
       episode ?? 1,
     );
-    if (subtitlesAndProvider && subtitlesAndProvider.length > 0) {
-      const subtitles = await Promise.all(
-        subtitlesAndProvider.map(async (subtitle) => {
-          let url = subtitle.subtitle.url;
-          const ttl = subtitle.subtitle.ttl ?? 0;
-          if (subtitle.subtitle.subtitle) {
-            url = SubtitleService.getSubtitleUrl(subtitle.subtitle.id);
-          }
-          const isExpired =
-            subtitle.subtitle.updatedAt.getTime() + ttl < Date.now();
-          if (checkTTL && isExpired) {
-            return;
-          }
-          return {
-            id: id,
-            label: subtitle.provider_content.provider,
-            lang: subtitle.subtitle.lang,
-            url: url,
-          };
-        }),
-      );
-      return subtitles.filter((subtitle) => subtitle !== undefined);
+    if (!rows || rows.length === 0) return [];
+
+    const now = Date.now();
+    const subtitles: Subtitle[] = [];
+    for (const row of rows) {
+      const ttl = row.subtitle.ttl ?? 0;
+      const isExpired = row.subtitle.updatedAt.getTime() + ttl < now;
+      if (checkTTL && isExpired) continue;
+
+      const url = row.subtitle.subtitle
+        ? SubtitleService.getSubtitleUrl(row.subtitle.id)
+        : row.subtitle.url;
+      subtitles.push({
+        id: row.subtitle.id,
+        label: row.provider_content.provider,
+        lang: row.subtitle.lang,
+        url,
+      });
     }
-    return [];
+    return subtitles;
   }
 
   static getSubtitleUrl(id: string) {
@@ -64,10 +65,7 @@ class SubtitleService {
   }
 
   static async getTotalSubtitles() {
-    const subtitles = await getCountSubtitles();
-    if (!subtitles) return 0;
-    const total = Number(subtitles[0]?.count ?? 0);
-    return total;
+    return extractCount(await getCountSubtitles());
   }
 
   static async syncSubtitles(
@@ -75,32 +73,41 @@ class SubtitleService {
     name: string,
     id: string,
     episode?: number,
+    season: number = 1,
   ) {
-    // Process each new subtitle: check URL match with saved subtitles
-    const savedSubtitles = await SubtitleService.getSubtitlesFromDb(
+    if (newSubtitles.length === 0) return;
+
+    const savedRows = await getSubtitlesJoinProvider(
       `${name}:${id}`,
-      1,
+      season,
       episode ?? 1,
-      false,
     );
-    const processedSubtitleRows = await Promise.all(
-      newSubtitles.map(async (row) => {
-        // Find matching saved subtitle by URL
-        const matchingSaved = savedSubtitles.find((s) => s.lang === row.lang);
-        if (!matchingSaved) {
-          return row;
-        } else if (matchingSaved.url === row.url) {
-          // URL matches - double the TTL and update the record
-          row.ttl = TTL_MS.stream * 2;
-          row.id = matchingSaved.id;
-        } else {
-          // URL doesn't match - remove the old subtitle from DB
-          deleteSubtitle(matchingSaved.id);
-        }
+    const savedByLang = new Map(
+      savedRows.map((row) => [row.subtitle.lang, row.subtitle]),
+    );
+
+    const staleIds: string[] = [];
+    const processedRows = newSubtitles.map((row) => {
+      const existing = savedByLang.get(row.lang);
+      if (!existing) {
         return row;
-      }),
-    );
-    upsertSubtitles(processedSubtitleRows);
+      }
+      if (existing.url === row.url) {
+        return {
+          ...row,
+          id: existing.id,
+          ttl: TTL_MS.stream * 2,
+        };
+      }
+      staleIds.push(existing.id);
+      return row;
+    });
+
+    if (staleIds.length > 0) {
+      await Promise.all(staleIds.map((staleId) => deleteSubtitle(staleId)));
+    }
+    await upsertSubtitles(processedRows);
   }
 }
+
 export default SubtitleService;
