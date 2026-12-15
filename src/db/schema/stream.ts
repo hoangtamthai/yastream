@@ -1,5 +1,5 @@
-import { bigint, index, pgTable, text, timestamp } from "drizzle-orm/pg-core";
-import { unique } from "drizzle-orm/pg-core/unique-constraint";
+import { bigint, index, pgTable, text, unique } from "drizzle-orm/pg-core";
+import { timestamps } from "./common.js";
 import { providerContent } from "./provider_content.js";
 
 export const stream = pgTable(
@@ -19,19 +19,7 @@ export const stream = pgTable(
     resolution: text("resolution"),
     size: text("size"),
     duration: text("duration"),
-    createdAt: timestamp("created_at", {
-      withTimezone: true,
-      mode: "date",
-    })
-      .notNull()
-      .defaultNow(),
-    updatedAt: timestamp("updated_at", {
-      withTimezone: true,
-      mode: "date",
-    })
-      .notNull()
-      .defaultNow()
-      .$onUpdate(() => new Date()),
+    ...timestamps(),
     ttl: bigint("ttl", { mode: "number" }),
   },
   (table) => [

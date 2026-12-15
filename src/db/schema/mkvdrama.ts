@@ -1,6 +1,8 @@
-import { bigint, pgTable, text, timestamp } from "drizzle-orm/pg-core";
+import { bigint, pgTable, text } from "drizzle-orm/pg-core";
+import { timestamps } from "./common.js";
 import { ouo } from "./ouo.js";
 import { providerContent } from "./provider_content.js";
+
 export const mkvdrama = pgTable("mkvdrama", {
   id: text("id").primaryKey(),
   providerContentId: text("provider_content_id")
@@ -10,21 +12,8 @@ export const mkvdrama = pgTable("mkvdrama", {
     .unique()
     .references(() => ouo.id),
   quality: text("quality").notNull(),
-  createdAt: timestamp("created_at", {
-    withTimezone: true,
-    mode: "date",
-  })
-    .notNull()
-    .defaultNow(),
-  updatedAt: timestamp("updated_at", {
-    withTimezone: true,
-    mode: "date",
-  })
-    .notNull()
-    .defaultNow()
-    .$onUpdate(() => new Date()),
+  ...timestamps(),
   ttl: bigint("ttl", { mode: "number" }),
 });
 
-export type EMkvdrama = typeof mkvdrama.$inferSelect;
 export type EMkvdramaInsert = typeof mkvdrama.$inferInsert;

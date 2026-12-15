@@ -1,12 +1,7 @@
-import {
-  bigint,
-  index,
-  pgTable,
-  text,
-  timestamp,
-  unique,
-} from "drizzle-orm/pg-core";
+import { bigint, index, pgTable, text, unique } from "drizzle-orm/pg-core";
+import { timestamps } from "./common.js";
 import { providerContent } from "./provider_content.js";
+
 export const subtitle = pgTable(
   "subtitle",
   {
@@ -19,19 +14,7 @@ export const subtitle = pgTable(
     url: text("url").notNull(),
     lang: text("lang").notNull(),
     subtitle: text("subtitle"),
-    createdAt: timestamp("created_at", {
-      withTimezone: true,
-      mode: "date",
-    })
-      .notNull()
-      .defaultNow(),
-    updatedAt: timestamp("updated_at", {
-      withTimezone: true,
-      mode: "date",
-    })
-      .notNull()
-      .defaultNow()
-      .$onUpdate(() => new Date()),
+    ...timestamps(),
     ttl: bigint("ttl", { mode: "number" }),
   },
   (table) => [
@@ -51,7 +34,5 @@ export const subtitle = pgTable(
   ],
 );
 
-export type ESubtitle = typeof subtitle.$inferSelect;
 export type ESubtitleInsert = typeof subtitle.$inferInsert;
-
 export type SubtitleInsert = Omit<ESubtitleInsert, "createdAt">;

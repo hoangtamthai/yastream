@@ -1,33 +1,35 @@
-import { asc, count, eq, sql } from "drizzle-orm";
+import { asc, count, eq } from "drizzle-orm";
 import { handleError } from "../../utils/error.js";
-import { Logger } from "../../utils/logger.js";
 import { db } from "../drizzle.js";
 import { EJobInsert, job, JOB_STATUS } from "../schema/job.js";
+import { buildExcludedSet, dbLogger, dedupeByKey } from "./helpers.js";
 
-const logger = new Logger("DB");
 export async function insertJobs(jobs: EJobInsert[]) {
-  if (!db) return;
+  if (!db || jobs.length === 0) return;
+  const deduped = dedupeByKey(jobs, (j) => j.id);
   try {
-    await db.insert(job).values(jobs);
+    await db.insert(job).values(deduped).onConflictDoNothing({ target: job.id });
   } catch (e) {
-    handleError(e, logger, `Failed to insert job ${jobs[0]?.id}`);
+    handleError(e, dbLogger, `Failed to insert job ${deduped[0]?.id}`);
   }
 }
+
 export async function upsertJobs(jobs: EJobInsert[]) {
-  if (!db) return;
+  if (!db || jobs.length === 0) return;
+  const deduped = dedupeByKey(jobs, (j) => j.id);
   try {
     await db
       .insert(job)
-      .values(jobs)
+      .values(deduped)
       .onConflictDoUpdate({
         target: job.id,
-        set: {
-          status: sql.raw(`excluded.${job.status.name}`),
-          data: sql.raw(`excluded.${job.data.name}`),
-        },
+        set: buildExcludedSet({
+          status: job.status,
+          data: job.data,
+        }),
       });
   } catch (e) {
-    handleError(e, logger, `Failed to upsert job`);
+    handleError(e, dbLogger, `Failed to upsert job`);
   }
 }
 
@@ -44,22 +46,14 @@ export async function getFirstJob() {
 
 export async function countJob() {
   if (!db) return;
-  const number = await db
+  return db
     .select({ count: count(job.id) })
     .from(job)
     .where(eq(job.status, JOB_STATUS.PENDING));
-  // .run();
-  return number;
-}
-
-export async function deleteJob(id: string) {
-  if (!db) return;
-  const row = db.delete(job).where(eq(job.id, id));
-  return row;
 }
 
 export async function getJobById(id: string) {
-  if (!db) return;
+  if (!db || !id) return;
   const [row] = await db.select().from(job).where(eq(job.id, id)).limit(1);
   return row;
 }
