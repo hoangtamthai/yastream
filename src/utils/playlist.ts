@@ -1,25 +1,30 @@
 export function toAbsoluteM3u8(url: string, playlist: string) {
-  const lines = playlist.split("\n");
-  let isM3u8 = false;
-  let basePath = '';
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (!line) continue;
-
-    // Check for valid m3u8 header
-    if (line.startsWith('#EXTM3U')) {
-      isM3u8 = true;
-      // Extract base path from URL (origin only)
-      const urlObj = new URL(url);
-      basePath = urlObj.origin + '/';
-    }
-
-    // Fix relative m3u8 paths by prepending base path
-    if (isM3u8 && line.startsWith('/') && line.endsWith('.m3u8')) {
-      lines[i] = basePath + line.slice(1);
-    }
+  const lines = playlist.split(/\r?\n/);
+  if (!lines.some((line) => line.trim().startsWith("#EXTM3U"))) {
+    return playlist;
   }
 
-  return isM3u8 ? lines.join("\n") : playlist;
+  const resolveUri = (uri: string): string => {
+    try {
+      return new URL(uri, url).toString();
+    } catch {
+      return uri;
+    }
+  };
+
+  return lines
+    .map((rawLine) => {
+      const line = rawLine.trim();
+      if (!line) return rawLine;
+      if (line.startsWith("#")) {
+        return line.replace(/URI="([^"]+)"/g, (_match, uri) => {
+          return `URI="${resolveUri(uri)}"`;
+        });
+      }
+      if (/^https?:\/\//i.test(line)) {
+        return line;
+      }
+      return resolveUri(line);
+    })
+    .join("\n");
 }

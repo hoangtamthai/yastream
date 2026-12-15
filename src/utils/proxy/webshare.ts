@@ -1,9 +1,9 @@
 import { AxiosProxyConfig } from "axios";
 import { ENV } from "../env.js";
 
-export function getWebshareProxyConfig() {
+export function getWebshareProxyConfig(): AxiosProxyConfig | undefined {
   if (!ENV.PROXY_WEBSHARE_URL) return undefined;
-  const proxyConfig: AxiosProxyConfig = {
+  return {
     host: ENV.PROXY_WEBSHARE_URL,
     port: ENV.PROXY_WEBSHARE_PORT,
     auth: {
@@ -12,10 +12,11 @@ export function getWebshareProxyConfig() {
     },
     protocol: "http",
   };
-  return proxyConfig;
 }
 
 export function getWebshareProxyUrl() {
   if (!ENV.PROXY_WEBSHARE_URL) return undefined;
-  return `http://${ENV.PROXY_WEBSHARE_USERNAME}:${ENV.PROXY_WEBSHARE_PASSWORD}@${ENV.PROXY_WEBSHARE_URL}:${ENV.PROXY_WEBSHARE_PORT}`;
+  const user = encodeURIComponent(ENV.PROXY_WEBSHARE_USERNAME);
+  const pass = encodeURIComponent(ENV.PROXY_WEBSHARE_PASSWORD);
+  return `http://${user}:${pass}@${ENV.PROXY_WEBSHARE_URL}:${ENV.PROXY_WEBSHARE_PORT}`;
 }
