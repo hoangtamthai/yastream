@@ -5,10 +5,8 @@ import {
   MetaPreview,
   MetaVideo,
   Stream,
-  Subtitle,
 } from "@stremio-addon/sdk";
 import * as cheerio from "cheerio";
-import { CookieData } from "puppeteer";
 import { uuidv7 } from "uuidv7";
 import { upsertStream } from "../db/queries.js";
 import {
@@ -21,6 +19,7 @@ import { EOuoInsert } from "../db/schema/ouo.js";
 import { Prefix, UserConfig } from "../lib/manifest.js";
 import {
   addJob,
+  addJobs,
   getJob,
   getJobQueue,
   JobMkvdramaScrape,
@@ -38,16 +37,13 @@ import { getRedirectedUrlCDP } from "../utils/browser/puppeteer.js";
 import { cache, TTL_MS } from "../utils/cache.js";
 import {
   FILECRYPT_HOST,
-  FILECRYPT_ORIGIN,
   MKVDRAMA_HOST,
   MKVDRAMA_ORIGIN,
   VIEWCRATE_HOST,
-  VIEWCRATE_ORIGIN,
 } from "../utils/constant.js";
+import { hashMD5 } from "../utils/crypto.js";
 import { getOrigin } from "../utils/domain.js";
 import { handleError, MkvdramaError, OuoError } from "../utils/error.js";
-import { extractTitle } from "../utils/format.js";
-import { matchTitle } from "../utils/fuse.js";
 import { Quality } from "../utils/info.js";
 import { ntfy } from "../utils/notify/ntfy.js";
 import { matchesAnyHost, matchesHost } from "../utils/url-validation.js";
@@ -58,6 +54,7 @@ import { getUrlsFromFilecrypt } from "./web/filecrypt.js";
 import { getUrlsFromMkvdrama } from "./web/mkvdrama.js";
 import { getOuoFinalUrl, getOuoId, OUO_HOSTS } from "./web/ouo.js";
 import { getUrlsFromViewcrateDlc } from "./web/viewcrate.js";
+
 interface MkvdramaSeries {
   id: string;
   title: string;
@@ -65,25 +62,6 @@ interface MkvdramaSeries {
   poster: string;
   type: ContentType;
   country: string;
-}
-interface MkvdramaSearch {
-  url: string;
-  title: string;
-  mkvdramaId: string;
-}
-
-interface MkvdramaDetail {
-  title: string;
-  description: string;
-  thumbnail: string;
-  url: string;
-}
-
-interface MkvdramaEpisode {
-  id: string;
-  number: number;
-  title: string;
-  url: string;
 }
 
 const BEST_QUALITIES = ["2160p", "1080pHD", "1080p"];
@@ -97,6 +75,13 @@ const MKVDRAMA_COUNTRY: Record<string, string> = {
   Popular: "",
 };
 
+function safeIsoString(dateStr?: string): string {
+  const parsed = dateStr ? new Date(dateStr) : new Date();
+  return Number.isNaN(parsed.getTime())
+    ? new Date().toISOString()
+    : parsed.toISOString();
+}
+
 export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
   readonly baseUrl = MKVDRAMA_ORIGIN;
   readonly supportedPrefix: Prefix[] = [
@@ -108,17 +93,18 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
     Prefix.MKVDRAMA,
   ];
   readonly pageSize = 30;
+
   async searchCatalog(
     args: CatalogHandlerArgs,
-    config: UserConfig,
+    _config: UserConfig,
   ): Promise<MetaPreview[]> {
     const { type, extra } = args;
     const search = extra.search;
     if (!search) return [];
     this.logger.log(`Search | ${search}`);
-    const url = `${this.baseUrl}/search?q=${search}`;
+    const url = `${this.baseUrl}/search?q=${encodeURIComponent(search)}`;
     const cacheKey = `search:${this.name}:${url}`;
-    const cacheResult: MetaPreview[] = cache.get(cacheKey);
+    const cacheResult: MetaPreview[] | null = cache.get(cacheKey);
     if (cacheResult) return cacheResult;
     const items = await this.getItems(url);
     const catalog: MetaPreview[] = items.map((item) => ({
@@ -133,16 +119,17 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
 
   async getCatalog(
     args: CatalogHandlerArgs,
-    config: UserConfig,
+    _config: UserConfig,
   ): Promise<MetaPreview[]> {
     const { id, type, extra } = args;
-    const cacheKey = `catalog:${this.name}:${id}`;
-    const cacheResult: MetaPreview[] = cache.get(cacheKey);
-    if (cacheResult) return cacheResult;
-    const [prefix, _, country] = id.split(".");
     const skip = extra.skip;
-    const page = skip ? Math.ceil(skip / this.pageSize) + 1 : 1;
-    const countryName = MKVDRAMA_COUNTRY[country!];
+    const cacheKey = `catalog:${this.name}:${id}:${skip ?? 0}`;
+    const cacheResult: MetaPreview[] | null = cache.get(cacheKey);
+    if (cacheResult) return cacheResult;
+
+    const [, , country] = id.split(".");
+    const page = this.getPage(this.pageSize, skip);
+    const countryName = MKVDRAMA_COUNTRY[country ?? ""] ?? "";
     const url = `${this.baseUrl}/titles?country[]=${countryName}&status=&type=drama&order=latest&page=${page}`;
     const items = await this.getItems(url);
     const catalog: MetaPreview[] = items.map((item) => ({
@@ -157,21 +144,19 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
 
   async getMeta(
     content: ContentDetail,
-    type: ContentType,
+    _type: ContentType,
   ): Promise<MetaDetail | null> {
     const { mkvdramaId } = content;
     if (!mkvdramaId) return null;
     const metaKey = `meta:${this.name}:${mkvdramaId}`;
-    const cacheMeta: MetaDetail = cache.get(metaKey);
+    const cacheMeta: MetaDetail | null = cache.get(metaKey);
     if (cacheMeta) return cacheMeta;
     const data = await this.getDetailAndEpisodes(mkvdramaId);
-    if (!data) return null;
-    const { detail, episodes } = data;
-    if (!detail) return null;
+    if (!data?.detail) return null;
     const meta: MetaDetail = {
-      ...detail,
+      ...data.detail,
       type: "series",
-      videos: episodes,
+      videos: data.episodes,
     };
     cache.set(metaKey, meta, 60 * 60 * 1000);
     return meta;
@@ -182,23 +167,23 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
     config: UserConfig,
   ): Promise<Stream[]> {
     try {
-      const { title, type, year, id, season } = content;
+      const { title, type, id, season } = content;
       this.logger.log(`Stream | ${title} ${id}`);
-      let mkvdramaId = content.mkvdramaId;
-      const episode = content.episode ?? 1;
-      const configKey = `${config.tbKey}:${config.mfpUrl}:${config.mfpPass}`;
-      const streamKey = `streams:${type}:${configKey}:${this.name}:${id}:${season}:${episode}`;
-      const cacheStreams: Stream[] = cache.get(streamKey);
-      if (cacheStreams) return cacheStreams;
-      // if (!mkvdramaId) {
-      //   mkvdramaId = (await this.getSearch(title, year, season))?.mkvdramaId;
-      // }
+      const mkvdramaId = content.mkvdramaId;
       if (!mkvdramaId) return [];
+
+      const episode = content.episode ?? 1;
+      const configHash = hashMD5(
+        `${config.tbKey}:${config.mfpUrl}:${config.mfpPass}`,
+      );
+      const streamKey = `streams:${type}:${configHash}:${this.name}:${id}:${season}:${episode}`;
+      const cacheStreams: Stream[] | null = cache.get(streamKey);
+      if (cacheStreams) return cacheStreams;
+
       const dbStreams = await StreamService.getDbStreams(
         `${this.name}:${mkvdramaId}`,
-        // season ?? 1,
         1,
-        episode ?? 1,
+        episode,
         this.displayName,
         config,
       );
@@ -209,18 +194,12 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
 
       // Add job
       const jobId = `job:streams:${this.name}:${mkvdramaId}`;
-      const job = await getJob(jobId);
-      const { total, wait } = await getJobQueue();
+      const [job, queue] = await Promise.all([getJob(jobId), getJobQueue()]);
+      const { total, wait } = queue;
       let description = `${total} in queue\nWait about ${wait} minutes`;
       if (job) {
-        switch (job.status) {
-          case JOB_STATUS.PENDING:
-            break;
-          case JOB_STATUS.FAILED:
-            description = `Failed to get stream\nThis stream flow is not implemented yet\nAdmin will check this`;
-            break;
-          default:
-            break;
+        if (job.status === JOB_STATUS.FAILED) {
+          description = `Failed to get stream\nThis stream flow is not implemented yet\nAdmin will check this`;
         }
       } else {
         await addJob({
@@ -234,7 +213,7 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
       return [
         {
           name: this.displayName,
-          description: description,
+          description,
           externalUrl: getOrigin(),
           behaviorHints: {
             notWebReady: true,
@@ -248,41 +227,17 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
     }
   }
 
-  async getSearch(
-    title: string,
-    year: number,
-    season?: number,
-  ): Promise<MkvdramaSearch | null> {
-    const extractedTitle = extractTitle(title);
-    const url = `${this.baseUrl}/search?q=${extractedTitle.title}`;
-    this.logger.log(`GET search | ${url}`);
-    const data = await axiosGet<string>(url);
-    if (!data) return null;
-
-    const searches = this.parseSearch(data);
-    const match = matchTitle(searches, title, year, season);
-    if (!match[0]) return null;
-    const matchDetail = match[0];
-    return matchDetail;
-  }
-
-  async getSubtitles(content: ContentDetail): Promise<Subtitle[]> {
-    return [];
-  }
-
   async getItems(url: string): Promise<MkvdramaSeries[]> {
     try {
       this.logger.log(`GET items | ${url}`);
       const data = await this._fetchDirectAndFlareSolverr(url);
       if (!data) return [];
-      let content = "";
-      if (typeof data == "string") content = data;
-      else {
-        content = data.solution?.response || content;
-      }
+      const content =
+        typeof data === "string" ? data : (data.solution?.response ?? "");
+      if (!content) return [];
       const $ = cheerio.load(content);
-      const articles = $("article.bs").toArray();
-      const results: MkvdramaSeries[] = articles
+      return $("article.bs")
+        .toArray()
         .map((el) => {
           const $el = $(el);
           const a = $el.find("a.tip");
@@ -305,26 +260,10 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
           };
         })
         .filter((item) => item.title && item.url);
-      return results;
     } catch (error) {
-      this.logger.error(`getItems failed: ${error}`);
+      handleError(error, this.logger, `getItems (${url})`);
       return [];
     }
-  }
-
-  parseSearch(html: string): MkvdramaSearch[] {
-    const $ = cheerio.load(html);
-    const series: MkvdramaSearch[] = [];
-    $("article.bs").each((_, el) => {
-      const href = $(el).find('a[itemprop="url"]').attr("href");
-      const title = $(el).find("b").text().trim();
-      if (href && title) {
-        const mkvdramaId = href.replace(/^\//, "").replace(/\/$/, "");
-        const url = new URL(href, this.baseUrl).toString();
-        series.push({ title, url, mkvdramaId });
-      }
-    });
-    return series;
   }
 
   async getDetailAndEpisodes(id: string): Promise<{
@@ -344,74 +283,77 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
         return null;
       }
       const $ = cheerio.load(content);
-      const rawTitle = $("title").text();
-      const title =
-        $("h1").text().trim() || rawTitle.slice(0, rawTitle.indexOf("at"));
+      const rawTitle = $("title").text().trim();
+      const atIdx = rawTitle.indexOf(" at ");
+      const fallbackTitle =
+        atIdx > 0 ? rawTitle.slice(0, atIdx).trim() : rawTitle;
+      const title = $("h1").text().trim() || fallbackTitle;
       const description = $(".entry-content p").first().text().trim();
       const thumbnail = $('meta[property="og:image"]').attr("content") || "";
-      const time = $("time").text();
+      const releasedIso = safeIsoString($("time").first().text().trim());
+
       const detail: MetaDetail = {
         id: `${this.name}:${id}`,
         name: title,
         type: "series",
-        description: description,
+        description,
         poster: thumbnail,
         background: thumbnail,
-        released: new Date(time).toISOString(),
+        released: releasedIso,
       };
+
       const qualityBlocks = $("div.soraddlx").toArray();
       const ouoRedirectLinks: { link: string; quality: string }[] = [];
-      let minEpisode = 0;
+      let minEpisode = Infinity;
       let maxEpisode = 0;
+
       for (const qualityBlock of qualityBlocks) {
         const $qualityBlock = $(qualityBlock);
-        const h3Text: string = $qualityBlock.find("h3").text() || "";
+        const h3Text = $qualityBlock.find("h3").text() || "";
         const titleMatch = h3Text.match(/Episode\s+(\d+)\s*-\s*(\d+)/i);
         if (titleMatch) {
-          minEpisode = parseInt(titleMatch[1]!, 10);
-          maxEpisode = parseInt(titleMatch[2]!, 10);
+          const startEp = parseInt(titleMatch[1]!, 10);
+          const endEp = parseInt(titleMatch[2]!, 10);
+          if (startEp < minEpisode) minEpisode = startEp;
+          if (endEp > maxEpisode) maxEpisode = endEp;
         }
         const linkBlocks = $qualityBlock.find("div.soraurlx").toArray();
-        if (linkBlocks.length === 0) continue;
-        linkBlocks.forEach((linkBlock) => {
-          const $link = $(linkBlock);
-          const links = $link.find("a").toArray();
-          const $quality = $link.find("strong");
-          links.forEach((link) => {
-            const $link = $(link);
-            const ouoRedirectLink: string = $link.attr("href") || "";
-            const quality: string = $quality.text();
-            if ($link.text().trim().includes("Link 1") && quality) {
+        for (const linkBlock of linkBlocks) {
+          const $linkBlock = $(linkBlock);
+          const quality = $linkBlock.find("strong").text().trim();
+          if (!quality) continue;
+          $linkBlock.find("a").each((_, linkEl) => {
+            const $a = $(linkEl);
+            const ouoRedirectLink = $a.attr("href") || "";
+            if ($a.text().trim().includes("Link 1") && ouoRedirectLink) {
               this.logger.log(
                 `ouoRedirectLink ${ouoRedirectLink}, quality ${quality}`,
               );
               ouoRedirectLinks.push({ link: ouoRedirectLink, quality });
             }
           });
-        });
+        }
       }
+
       const season = 1;
       const episodes: MetaVideo[] = [];
       const highQualities = ["1080p", "1080pHD"];
-      for (let ep = minEpisode; ep <= maxEpisode; ep++) {
-        const ouoLink = ouoRedirectLinks.find((link) =>
-          highQualities.includes(link.quality),
-        )?.link;
-        if (!ouoLink) continue;
-        const title = ouoRedirectLinks.find((link) =>
-          highQualities.includes(link.quality),
-        )?.quality;
-        if (!title) continue;
-        const episode: MetaVideo = {
-          id: `${this.name}:${ouoLink}:${season}:${ep}`,
-          title: `${detail.name} ${highQualities}`,
-          episode: ep,
-          season: season,
-          overview: `${highQualities} Download`,
-          released: new Date(time).toISOString(),
-        };
-        episodes.push(episode);
+      const matchedQuality = ouoRedirectLinks.find((link) =>
+        highQualities.includes(link.quality),
+      );
+      if (matchedQuality && Number.isFinite(minEpisode) && maxEpisode >= minEpisode) {
+        for (let ep = minEpisode; ep <= maxEpisode; ep++) {
+          episodes.push({
+            id: `${this.name}:${id}:${season}:${ep}`,
+            title: `${detail.name} ${matchedQuality.quality}`,
+            episode: ep,
+            season,
+            overview: `${matchedQuality.quality} Download`,
+            released: releasedIso,
+          });
+        }
       }
+
       // Extract password from admin comment (first moderator comment)
       const password =
         $(".fe-role-badge--moderator")
@@ -426,8 +368,8 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
         detail,
         episodes,
         links: ouoRedirectLinks,
-        response: response,
-        password: password,
+        response,
+        password,
       };
     } catch (error) {
       handleError(error, this.logger, `getDetailAndEpisodes failed`);
@@ -445,7 +387,7 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
     const $ = cheerio.load(content);
     const contents = $("article.bs")
       .toArray()
-      .map((el) => {
+      .map((el): ContentDetail => {
         const $el = $(el);
         const $a = $el.find("a.tip");
         const href = $a.attr("href") || "";
@@ -454,16 +396,13 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
           $a.attr("title") ||
           $el.find("h2").attr("content") ||
           $el.find("h2").text().trim();
-        const country = $el.find(".country").text().trim();
-        const type: ContentType = "series";
-        const content: ContentDetail = {
+        return {
           id,
           mkvdramaId: id,
           title,
-          type,
+          type: "series",
           year: new Date().getFullYear(),
         };
-        return content;
       });
     this.logger.log(`Page ${pageUrl}: ${contents.length}`);
     return contents;
@@ -471,45 +410,41 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
 
   async runMkvdramaScrape(job: EJob) {
     const jobData: JobMkvdramaScrape = JSON.parse(job.data);
-    const pageUrl = jobData.pageUrl;
-    const contents = await this.getContentsFromPage(pageUrl);
-    contents.forEach((content) => {
-      const jobId = `job:streams:${this.name}:${content.mkvdramaId}`;
-      const jobData: JobMkvdramaStream = {
+    const contents = await this.getContentsFromPage(jobData.pageUrl);
+    const jobsToInsert = contents.map((content) => {
+      const payload: JobMkvdramaStream = {
         mkvdramaId: content.id,
         content,
       };
-      addJob({
-        id: jobId,
+      return {
+        id: `job:streams:${this.name}:${content.mkvdramaId}`,
         status: JOB_STATUS.PENDING,
         type: JOB_TYPE.MKVDRAMA_STREAM,
-        data: JSON.stringify(jobData),
-      });
+        data: JSON.stringify(payload),
+      };
     });
+    await addJobs(jobsToInsert);
   }
 
   async runMkvdramaStream(job: EJob) {
     const jobData: JobMkvdramaStream = JSON.parse(job.data);
-    const mkvdramaId = jobData.mkvdramaId;
-    const content = jobData.content;
+    const { mkvdramaId, content } = jobData;
     const providerContentId = `${this.name}:${mkvdramaId}`;
 
-    const dbMkvdrama = await this.getDbMkvdrama(`${this.name}:${mkvdramaId}`);
-    let ouos: (EOuoInsert & { quality: Quality })[] = [];
-    if (dbMkvdrama && dbMkvdrama.length > 0) {
-      dbMkvdrama.forEach((mkvdrama) => {
-        const ouo = mkvdrama.ouo;
-        if (ouo) ouos.push({ ...ouo, quality: mkvdrama.quality as Quality });
-      });
+    const dbMkvdrama = await getMkvdrama(providerContentId);
+    const ouos: (EOuoInsert & { quality: Quality })[] = [];
+    for (const row of dbMkvdrama) {
+      if (row.ouo) {
+        ouos.push({ ...row.ouo, quality: row.quality as Quality });
+      }
     }
 
     if (ouos.length === 0) {
       const data = await this.getDetailAndEpisodes(mkvdramaId);
-      if (!data || !(data.links.length > 0)) {
+      if (!data || data.links.length === 0) {
         throw new MkvdramaError("No data found");
       }
       const detail = data.detail;
-      // resolve all links
       const bestLinks = data.links.filter((link) =>
         BEST_QUALITIES.includes(link.quality),
       );
@@ -527,62 +462,57 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
       const redirects = await Promise.all(
         links.map(async (link) => {
           const originalUrl = link.link;
-          if (!originalUrl) return;
+          if (!originalUrl) return undefined;
           let redirectedUrl: string | undefined;
           let id: string | undefined;
-          const isOuo = matchesAnyHost(originalUrl, OUO_HOSTS);
-          switch (true) {
-            case isOuo:
-              redirectedUrl = await getOuoFinalUrl(originalUrl);
-              id = getOuoId(originalUrl);
-              break;
-            case matchesHost(originalUrl, VIEWCRATE_ORIGIN):
-            case matchesHost(originalUrl, FILECRYPT_ORIGIN):
-              redirectedUrl = originalUrl;
-              id = getOuoId(originalUrl);
-              break;
-            default:
-              redirectedUrl = originalUrl;
-              break;
+          if (matchesAnyHost(originalUrl, OUO_HOSTS)) {
+            redirectedUrl = await getOuoFinalUrl(originalUrl);
+            id = getOuoId(originalUrl);
+          } else if (
+            matchesHost(originalUrl, VIEWCRATE_HOST) ||
+            matchesHost(originalUrl, FILECRYPT_HOST)
+          ) {
+            redirectedUrl = originalUrl;
+            id = getOuoId(originalUrl);
+          } else {
+            redirectedUrl = originalUrl;
           }
           if (id && redirectedUrl) {
-            const ouo: EOuoInsert & { quality: Quality } = {
+            return {
               id,
               originalUrl,
               redirectedUrl,
               password: data.password,
               quality: link.quality as Quality,
             };
-            // ouos.push(ouo);
-            return ouo;
           }
-          return;
+          return undefined;
         }),
       );
-      redirects.forEach((redirect) => {
+
+      for (const redirect of redirects) {
         if (redirect) ouos.push(redirect);
-      });
+      }
       if (ouos.length === 0) throw new OuoError("No ouo links found");
-      const upsertOuosPromise = upsertOuos(ouos);
 
       const syncContent = { ...content, title: detail.name };
       if (detail.poster) syncContent.thumbnail = detail.poster;
-      await ProviderService.syncContentAndProvider(
-        syncContent,
-        mkvdramaId,
-        this.name,
-      );
-      await upsertOuosPromise;
-      upsertMkvdramas(
-        ouos.map((ouo) => {
-          return {
-            id: uuidv7(),
-            providerContentId: providerContentId,
-            ouoId: ouo.id,
-            quality: ouo.quality,
-            ttl: TTL_MS.stream,
-          };
-        }),
+      await Promise.all([
+        upsertOuos(ouos),
+        ProviderService.syncContentAndProvider(
+          syncContent,
+          mkvdramaId,
+          this.name,
+        ),
+      ]);
+      await upsertMkvdramas(
+        ouos.map((ouo) => ({
+          id: uuidv7(),
+          providerContentId,
+          ouoId: ouo.id,
+          quality: ouo.quality,
+          ttl: TTL_MS.stream,
+        })),
       );
     }
 
@@ -592,40 +522,34 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
         if (!redirectedUrl) {
           throw new MkvdramaError("No redirected url");
         }
-        let urls = [];
+        let urls: string[] = [];
         let episodes: EpisodeHoster[] = [];
-        // can have protected content (password required)
         try {
-          switch (true) {
-            case matchesHost(redirectedUrl, VIEWCRATE_HOST):
-              const viewcrate = await getUrlsFromViewcrateDlc(redirectedUrl);
-              urls = viewcrate.urls;
-              episodes = viewcrate.episodes;
-              break;
-            case matchesHost(redirectedUrl, FILECRYPT_HOST):
-              const filecrypt = await getUrlsFromFilecrypt(redirectedUrl);
-              urls = filecrypt.urls;
-              episodes = filecrypt.episodes;
-              break;
-            case matchesHost(redirectedUrl, MKVDRAMA_HOST):
-              const mkvdrama = await getUrlsFromMkvdrama(redirectedUrl);
-              urls = mkvdrama.urls;
-              episodes = mkvdrama.episodes;
-              break;
-            default:
-              urls.push(redirectedUrl);
-              break;
+          if (matchesHost(redirectedUrl, VIEWCRATE_HOST)) {
+            const viewcrate = await getUrlsFromViewcrateDlc(redirectedUrl);
+            urls = viewcrate.urls;
+            episodes = viewcrate.episodes;
+          } else if (matchesHost(redirectedUrl, FILECRYPT_HOST)) {
+            const filecrypt = await getUrlsFromFilecrypt(redirectedUrl);
+            urls = filecrypt.urls;
+            episodes = filecrypt.episodes;
+          } else if (matchesHost(redirectedUrl, MKVDRAMA_HOST)) {
+            const mkvdrama = await getUrlsFromMkvdrama(redirectedUrl);
+            urls = mkvdrama.urls;
+            episodes = mkvdrama.episodes;
+          } else {
+            urls.push(redirectedUrl);
           }
         } catch (error) {
           handleError(error, this.logger, `Fail getUrlsFromViewcrateDlc`);
-          ntfy(
+          await ntfy(
             "yastream viewcrate/filecrypt failed",
             `${redirectedUrl}`,
             "min",
           );
           throw error;
         }
-        const streamRows = hosterToStream(
+        return hosterToStream(
           urls,
           episodes,
           ouo.quality,
@@ -634,63 +558,10 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
           mkvdramaId,
           "1",
         );
-        return streamRows;
       }),
     );
-    const streams = streamRows.flat().filter((stream) => stream !== undefined);
-    const streamMap = Object.groupBy(streams, (stream) => stream.episode);
-    Object.values(streamMap).forEach((episodeStreams) => {
-      if (episodeStreams) upsertStream(episodeStreams.flat());
-    });
-    return;
-  }
-
-  async getDbMkvdrama(providerContentId: string) {
-    return getMkvdrama(providerContentId);
-  }
-
-  async getRedirectedUrls(
-    urls: string[],
-    cookies?: CookieData[],
-    userAgent?: string,
-  ): Promise<string[] | null> {
-    let ouoLink: string | null = "";
-    try {
-      const redirectedUrls = await Promise.all(
-        urls.map(async (url) => {
-          ouoLink = await getRedirectedUrlCDP(url, cookies, userAgent);
-          return ouoLink;
-        }),
-      );
-      return redirectedUrls.filter((ouoLink) => ouoLink != null);
-    } catch (error) {
-      handleError(error, this.logger, `Fail getRedirectedUrls`);
-      return null;
-    }
-  }
-  /** First get from flaresolverr ~2s, if fail then browser CDP ~4s */
-  async getRedirectedUrl(
-    url: string,
-    cookies?: CookieData[],
-    userAgent?: string,
-  ): Promise<string | null> {
-    let ouoLink: string | null = "";
-    try {
-      const response = await getFlareSolverr(url, this.name, 1);
-      ouoLink = response?.solution?.url || null;
-      if (ouoLink) {
-        if (matchesAnyHost(ouoLink, OUO_HOSTS)) {
-          this.logger.log(`getRedirectedUrl ${url} from flaresolverr`);
-          return ouoLink;
-        }
-      }
-      ouoLink = await getRedirectedUrlCDP(url, cookies, userAgent);
-      this.logger.log(`getRedirectedUrl ${url} from puppeteer`);
-      return ouoLink;
-    } catch (error) {
-      handleError(error, this.logger, `Fail getRedirectedUrl ${url}`);
-      return null;
-    }
+    const streams = streamRows.flat().filter((s) => s !== undefined);
+    await upsertStream(streams);
   }
 
   async _fetchDirectAndFlareSolverr(
@@ -698,22 +569,10 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
   ): Promise<string | FlareSolverrResponse | null> {
     const response = await this._fetchDirect(url);
     if (response) return response;
-    return getFlareSolverr(url, this.name);
+    return await getFlareSolverr(url, this.name, 4);
   }
 
   async _fetchDirect(url: string): Promise<string | null> {
-    try {
-      const response = await axiosGet<string>(url, { headers: this.headers });
-      if (
-        response &&
-        !response.includes("cloudflare") &&
-        !response.includes("Checking your browser")
-      ) {
-        return response;
-      }
-    } catch (error) {
-      this.logger.warn(`Axios request failed: ${error}`);
-    }
-    return null;
+    return await axiosGet<string>(url);
   }
 }

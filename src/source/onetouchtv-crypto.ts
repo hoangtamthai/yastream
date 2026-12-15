@@ -1,5 +1,8 @@
 // Decryption
 import crypto from "crypto";
+import { formatError, Logger } from "../utils/logger.js";
+
+const logger = new Logger("ONETOUCHTV");
 const KEY_HEX = Buffer.from(
   "Njk2ZDM3MzI2MzY4NjE3MjUwNjE3MzczNzc2ZjcyNjQ2ZjY2NjQ0OTZlNjk3NDU2NjU2Mzc0NmY3MjUzNzQ2ZA==",
   "base64",
@@ -34,8 +37,7 @@ function base64ToBytes(b64: string): Uint8Array {
 function parseResult(text: string): any {
   try {
     const json = JSON.parse(text);
-    const res = json;
-    return typeof res === "string" ? JSON.parse(res) : res || json;
+    return typeof json === "string" ? JSON.parse(json) : json;
   } catch {
     return text;
   }
@@ -57,9 +59,7 @@ export function decryptString<T>(input: string): T {
     ]);
     return parseResult(decrypted.toString("utf8"));
   } catch (error) {
-    console.error("Decryption failed:", error);
+    logger.warn(`Decryption failed | ${formatError(error)}`);
     throw new Error("Decryption failed");
   }
 }
-
-// console.log(decryptString("K5@AeyvDate8WuIvULCet6FdMapTy2YSbhamEMeZotrIjkhdK56tcBOOktirKulSmCLcSggN7plq0g4i1A@W7A=="));

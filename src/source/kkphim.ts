@@ -1,79 +1,29 @@
-import {
-  CatalogHandlerArgs,
-  ContentType,
-  MetaDetail,
-  MetaPreview,
-  Stream,
-  Subtitle,
-} from "@stremio-addon/sdk";
-import { Prefix, UserConfig } from "../lib/manifest.js";
+import { Stream } from "@stremio-addon/sdk";
+import { UserConfig } from "../lib/manifest.js";
 import { axiosGet } from "../utils/axios.js";
 import { cache } from "../utils/cache.js";
+import { hashMD5 } from "../utils/crypto.js";
+import { handleError } from "../utils/error.js";
 import { formatStreamTitle } from "../utils/format.js";
-import { matchTitle, Search } from "../utils/fuse.js";
 import { probeStreamInfo } from "../utils/info.js";
 import { CountryCode, iso639FromCountryCode } from "../utils/language.js";
 import { getMediaflowproxyM3u8Url } from "../utils/mediaflowproxy.js";
 import { ContentDetail } from "./meta.js";
-import { BaseProvider } from "./provider.js";
+import {
+  PhimBaseProvider,
+  PhimEpisodeItem,
+  PhimMovie,
+  PhimServer,
+} from "./phim-base.js";
 
-interface KkphimSearchResponse {
-  data: {
-    items: KkphimMovie[];
-  };
-}
-interface KkphimMovie {
-  name: string;
-  origin_name: string;
-  slug: string;
-  poster_url: string;
-  year: number;
-}
 interface KkphimShowResponse {
   status: boolean;
-  movie: KkphimMovie;
-  episodes: KkphimEpisode[];
-}
-interface KkphimEpisode {
-  server_data: KkphimEpisodeItem[];
-}
-interface KkphimEpisodeItem {
-  name: string;
-  slug: string;
-  link_m3u8: string;
+  movie: PhimMovie;
+  episodes: PhimServer[];
 }
 
-export class KkphimScraper extends BaseProvider {
+export class KkphimScraper extends PhimBaseProvider {
   readonly baseUrl = "https://phimapi.com";
-  readonly supportedPrefix: Prefix[] = [
-    Prefix.IMDB,
-    Prefix.TMDB,
-    Prefix.TVDB,
-    Prefix.KISSKH,
-  ];
-
-  async searchCatalog(
-    args: CatalogHandlerArgs,
-    config: UserConfig,
-  ): Promise<MetaPreview[]> {
-    const { id, type, extra } = args;
-    const search = extra.search;
-    throw new Error("Method not implemented.");
-  }
-
-  async getCatalog(
-    args: CatalogHandlerArgs,
-    config: UserConfig,
-  ): Promise<MetaPreview[]> {
-    throw new Error("Method not implemented.");
-  }
-
-  async getMeta(
-    content: ContentDetail,
-    type: ContentType,
-  ): Promise<MetaDetail | null> {
-    throw new Error("Method not implemented.");
-  }
 
   async getStreams(
     content: ContentDetail,
@@ -81,10 +31,12 @@ export class KkphimScraper extends BaseProvider {
   ): Promise<Stream[]> {
     try {
       const { title, type, year, season, episode, tmdbId } = content;
-      const streamKey = `streams:${type}:${this.name}:${title}:${season}:${episode}`;
+      const proxyHash = hashMD5(`${config.mfpUrl}:${config.mfpPass}`);
+      const streamKey = `streams:${type}:${this.name}:${title}:${year}:${season}:${episode}:${config.info}:${proxyHash}`;
       const cacheStreams = cache.get(streamKey);
       if (cacheStreams) return cacheStreams;
-      let data = null;
+
+      let data: KkphimShowResponse | null = null;
       if (tmdbId) {
         const url = `${this.baseUrl}/tmdb/${type === "series" ? "tv" : "movie"}/${tmdbId}`;
         this.logger.log(`GET tmdbId | ${url}`);
@@ -93,67 +45,54 @@ export class KkphimScraper extends BaseProvider {
       if (!data?.status) {
         data = await this.searchTitle(title, year, season);
       }
-      if (!data) return [];
-      const subtitleServer = data.episodes[0];
-      if (!subtitleServer) return [];
-      const voiceOverServer = data.episodes[1];
-      let episodeDetails: KkphimEpisodeItem[] = [];
-      if (type === "series") {
-        episodeDetails = [
-          subtitleServer.server_data.find((episodeItem) =>
-            episodeItem.name.includes(episode?.toString() || "1"),
-          )!,
-        ];
-        if (voiceOverServer) {
-          episodeDetails.push(
-            voiceOverServer.server_data.find((episodeItem) =>
-              episodeItem.name.includes(episode?.toString() || "1"),
-            )!,
-          );
-        }
-      } else {
-        episodeDetails = [subtitleServer.server_data[0]!];
-        if (voiceOverServer) {
-          episodeDetails.push(voiceOverServer.server_data[0]!);
+      if (!data?.episodes?.length) return [];
+
+      const episodeEntries: Array<{ item: PhimEpisodeItem; index: number }> = [];
+      for (let i = 0; i < Math.min(data.episodes.length, 2); i++) {
+        const matched = this.findEpisodeItem(data.episodes[i], type, episode);
+        if (matched?.link_m3u8) {
+          episodeEntries.push({ item: matched, index: i });
         }
       }
+      if (episodeEntries.length === 0) return [];
+
       const name = data.movie.name;
-      const streamPromises = episodeDetails.map(async (item, index) => {
-        const link = item.link_m3u8;
-        this.logger.log(`Stream Url | ${link}`);
-        const proxyLink = getMediaflowproxyM3u8Url(link, config);
-        const info = config.info ? await probeStreamInfo(proxyLink) : undefined;
-        const formatTitle = formatStreamTitle(
-          `${name} | ${index === 0 ? "Phụ đề" : "Thuyết Minh"}`,
-          year,
-          season,
-          episode,
-          info,
-        );
-        const stream: Stream = {
-          name: this.displayName,
-          description: formatTitle,
-          url: proxyLink,
-          behaviorHints: {
-            countryWhitelist: [iso639FromCountryCode(CountryCode.vi)],
-            notWebReady: true,
-            bingeGroup: `${this.displayName}-${index === 0 ? "subtitle" : "voiceover"}`,
-            filename: `${formatTitle}-${this.name}`,
-          },
-        };
-        return stream;
-      });
-      const streams: Stream[] = await Promise.all(streamPromises);
-      cache.set(streamKey, streams, 8 * 60 * 60 * 1000);
-      return streams as Stream[];
+      const streams = await Promise.all(
+        episodeEntries.map(async ({ item, index }) => {
+          const link = item.link_m3u8;
+          this.logger.log(`Stream Url | ${link}`);
+          const proxyLink = getMediaflowproxyM3u8Url(link, config);
+          const info = config.info ? await probeStreamInfo(proxyLink) : undefined;
+          const label = index === 0 ? "Phụ đề" : "Thuyết Minh";
+          const formatTitle = formatStreamTitle(
+            `${name} | ${label}`,
+            year,
+            season,
+            episode,
+            info,
+          );
+          const stream: Stream = {
+            name: this.displayName,
+            description: formatTitle,
+            url: proxyLink,
+            behaviorHints: {
+              countryWhitelist: [iso639FromCountryCode(CountryCode.vi)],
+              notWebReady: true,
+              bingeGroup: `${this.displayName}-${index === 0 ? "subtitle" : "voiceover"}`,
+              filename: `${formatTitle}-${this.name}`,
+            },
+          };
+          return stream;
+        }),
+      );
+      if (streams.length > 0) {
+        cache.set(streamKey, streams, 8 * 60 * 60 * 1000);
+      }
+      return streams;
     } catch (error) {
-      this.logger.error(`Fail to get ${content.title}, ${error}`);
+      handleError(error, this.logger, `Failed to get streams ${content.title}`);
       return [];
     }
-  }
-
-  getSubtitles(content: ContentDetail): Promise<Subtitle[]> {
-    throw new Error("Method not implemented.");
   }
 
   async searchTitle(
@@ -161,28 +100,10 @@ export class KkphimScraper extends BaseProvider {
     year?: number,
     season?: number,
   ): Promise<KkphimShowResponse | null> {
-    const searchUrl = `${this.baseUrl}/v1/api/tim-kiem?keyword=${title}&year=${year}`;
-    this.logger.log(`GET search | ${searchUrl}`);
-    const data = await axiosGet<KkphimSearchResponse>(searchUrl);
-    if (!data) return null;
-    if (!data.data.items) return null;
-    const items = data.data.items.filter((item) => {
-      return item.year == year;
-    });
-    const searchItems = items.map((item) => {
-      const search: KkphimMovie & Search = {
-        ...item,
-        title: item.origin_name,
-      };
-      return search;
-    });
-    const detail = matchTitle(searchItems, title, year, season)[0];
-    if (!detail) return null;
-    const slug = detail.slug;
+    const slug = await this.searchMatchedSlug(title, year, season);
+    if (!slug) return null;
     const detailUrl = `${this.baseUrl}/phim/${slug}`;
     this.logger.log(`GET detail | ${detailUrl}`);
-    const movie = await axiosGet<KkphimShowResponse>(detailUrl);
-    if (!movie) return null;
-    return movie;
+    return await axiosGet<KkphimShowResponse>(detailUrl);
   }
 }

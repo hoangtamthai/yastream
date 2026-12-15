@@ -22,6 +22,7 @@ export interface ContentId {
   kisskhId?: string;
   onetouchtvId?: string;
   asiantvId?: string;
+  kissbaeId?: string;
   idramaId?: string;
   mkvdramaId?: string;
 }

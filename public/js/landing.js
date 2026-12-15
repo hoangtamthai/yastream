@@ -96,6 +96,7 @@ function newTomSelect(selector) {
 const kisskhSelect = newTomSelect("#kisskh-catalog");
 const onetouchtvSelect = newTomSelect("#onetouchtv-catalog");
 const asiantvSelect = newTomSelect("#asiantv-catalog");
+const kissbaeSelect = newTomSelect("#kissbae-catalog");
 // const mkvdramaSelect = newTomSelect("#mkvdrama-catalog");
 
 function getTomSelect(catalog) {
@@ -106,6 +107,8 @@ function getTomSelect(catalog) {
       return onetouchtvSelect;
     case "asiantv":
       return asiantvSelect;
+    case "kissbae":
+      return kissbaeSelect;
     // case "mkvdrama":
     //   return mkvdramaSelect;
     default:
@@ -116,6 +119,7 @@ const catalogs = [
   "kisskh",
   "onetouchtv",
   "asiantv",
+  "kissbae",
   //"mkvdrama",
 ];
 function updateCatalogs() {
@@ -138,6 +142,8 @@ const hiddenCatalogs = [
   "onetouchtv.series.Search",
   "asiantv.series.Search",
   "asiantv.movie.Search",
+  "kissbae.series.Search",
+  "kissbae.movie.Search",
   // "mkvdrama.series.Search",
   "idrama.series.iDrama",
   "idrama.series.Search",
