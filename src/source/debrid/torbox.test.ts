@@ -3,7 +3,6 @@ import { defaultConfig } from "../../lib/manifest.js";
 import { hashMD5 } from "../../utils/crypto.js";
 import {
   checkCache,
-  checkCacheLib,
   createWebdl,
   requestWebdl,
 } from "./torbox.js";

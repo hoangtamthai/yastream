@@ -4,11 +4,12 @@ import { DecryptitError } from "../../utils/error.js";
 import { Logger } from "../../utils/logger.js";
 
 interface DecryptitResponse {
-  success: {
-    message: string;
-    links: string[];
+  success?: {
+    message?: string;
+    links?: string[];
   };
 }
+
 const logger = new Logger("DECRYPTIT");
 
 export async function getUrlsFromDecryptit(dlcContent: string) {
@@ -17,7 +18,8 @@ export async function getUrlsFromDecryptit(dlcContent: string) {
     `${DECRYPTIT_ORIGIN}/decrypt/paste`,
     data,
   );
-  if (!response) throw new DecryptitError("No response");
-  logger.log(`getUrlsFromDecryptit ${response.success.links.length}`);
-  return response.success.links;
+  const links = response?.success?.links;
+  if (!links) throw new DecryptitError("No response links");
+  logger.log(`getUrlsFromDecryptit ${links.length}`);
+  return links;
 }

@@ -3,151 +3,136 @@ import axios, { AxiosRequestConfig } from "axios";
 import { axiosGet } from "../utils/axios.js";
 import { cache } from "../utils/cache.js";
 import { ENV } from "../utils/env.js";
+import { handleError, TvdbError } from "../utils/error.js";
 import { CountryCode, iso639FromCountryCode } from "../utils/language.js";
 import { BaseMeta, ContentDetail } from "./meta.js";
 import { Provider } from "./provider.js";
-import { TvdbError } from "../utils/error.js";
+
+interface TvdbAlias {
+  language: string;
+  name: string;
+}
 
 interface TvdbMovieResult {
   data: {
     id: number;
-    name: string; // original language
-    aliases: [
-      {
-        language: string;
-        name: string;
-      },
-    ];
+    name: string;
+    aliases?: TvdbAlias[];
     image: string;
     year: string;
   };
 }
 
 interface TvdbSeriesTranslationResult {
-  data: {
+  data?: {
     id: number;
-    name: string; // altTitle
+    name?: string;
     year: string;
     lang: string;
     alias: string[];
     overview: string;
   };
 }
+
 interface TvdbSeriesResult {
   data: {
     id: number;
-    name: string; // original language
-    aliases: [
-      {
-        language: string;
-        name: string;
-      },
-    ];
+    name: string;
+    aliases?: TvdbAlias[];
     firstAired: string;
     image: string;
     year: string;
     overview: string;
   };
 }
+
 class TVDBService extends BaseMeta {
   private apiKey: string = ENV.TVDB_API_KEY;
   private baseUrl: string = "https://api4.thetvdb.com/v4";
+  private authPromise: Promise<string> | null = null;
+
+  private extractEnglishTitle(
+    aliases: TvdbAlias[] | undefined,
+    fallbackName: string,
+  ): string {
+    const isoLanguage = iso639FromCountryCode(CountryCode.en);
+    return (
+      aliases?.find((alias) => alias.language === isoLanguage)?.name ||
+      fallbackName
+    );
+  }
 
   async getDetailTvdb(
     tvdbId: string,
     type: ContentType,
   ): Promise<ContentDetail | null> {
-    if (type === "series") {
-      return await this.getSeriesDetail(tvdbId);
-    } else {
-      return await this.getMovieDetail(tvdbId);
-    }
+    return type === "series"
+      ? await this.getSeriesDetail(tvdbId)
+      : await this.getMovieDetail(tvdbId);
   }
 
   async getMovieDetail(tvdbId: string): Promise<ContentDetail | null> {
     try {
-      const movie: TvdbMovieResult = await this._getMovie(tvdbId);
-
-      if (movie) {
-        const year = parseInt(movie.data.year);
-        const isoLanguage = iso639FromCountryCode(CountryCode.en);
-        const engTitle =
-          movie.data.aliases.filter((alias) => {
-            return alias.language === isoLanguage;
-          })?.[0]?.name || movie.data.name;
-        this.logger.log(`Get | ${engTitle} ${year}`);
-        return {
-          title: engTitle,
-          year: year,
-          type: "movie",
-          tvdbId: movie.data.id,
-          id: movie.data.id.toString(),
-        };
-      }
-
-      return null;
-    } catch (error: any) {
-      this.logger.error(`Get movie details error | ${error.message}`);
+      const movie = await this._getRequest<TvdbMovieResult>(`/movies/${tvdbId}`);
+      if (!movie?.data) return null;
+      const year = parseInt(movie.data.year, 10) || new Date().getFullYear();
+      const engTitle = this.extractEnglishTitle(
+        movie.data.aliases,
+        movie.data.name,
+      );
+      this.logger.log(`Get | ${engTitle} ${year}`);
+      return {
+        title: engTitle,
+        year,
+        type: "movie",
+        tvdbId: movie.data.id,
+        id: movie.data.id.toString(),
+      };
+    } catch (error) {
+      handleError(error, this.logger, `Get movie details (${tvdbId})`);
       return null;
     }
   }
 
   async getSeriesDetail(id: string): Promise<ContentDetail | null> {
     try {
-      const seriesPromise = this._getSeries(id);
-      const seriesEngPromise = this._getSeriesTranslation(id);
-      const seriesAll = await Promise.all([seriesPromise, seriesEngPromise]);
-      const series = seriesAll[0];
-      if (series) {
-        const year = series.data.year;
-        const isoLanguage = iso639FromCountryCode(CountryCode.en);
-        const engTitle =
-          series.data.aliases.filter((alias) => {
-            return alias.language === isoLanguage;
-          })?.[0]?.name || series.data.name;
-        const altTitle = seriesAll[1].data.name;
-        this.logger.log(`Get | ${engTitle} ${year}`);
+      const [series, seriesEng] = await Promise.all([
+        this._getRequest<TvdbSeriesResult>(`/series/${id}`),
+        this._getRequest<TvdbSeriesTranslationResult>(
+          `/series/${id}/translations/eng`,
+        ),
+      ]);
+      if (!series?.data) return null;
+      const year = parseInt(series.data.year, 10) || new Date().getFullYear();
+      const engTitle = this.extractEnglishTitle(
+        series.data.aliases,
+        series.data.name,
+      );
+      const altTitle = seriesEng?.data?.name;
+      this.logger.log(`Get | ${engTitle} ${year}`);
+      if (altTitle) {
         this.logger.log(`Get alternative title | ${altTitle} ${year}`);
-        return {
-          title: engTitle,
-          altTitle: altTitle,
-          overview: series.data.overview,
-          year: parseInt(year),
-          type: "series",
-          tvdbId: series.data.id,
-          id: series.data.id.toString(),
-        };
       }
-
-      return null;
-    } catch (error: any) {
-      this.logger.error(`Get series details error | ${error.message}`);
+      const detail: ContentDetail = {
+        title: engTitle,
+        overview: series.data.overview,
+        year,
+        type: "series",
+        tvdbId: series.data.id,
+        id: series.data.id.toString(),
+      };
+      if (altTitle) detail.altTitle = altTitle;
+      return detail;
+    } catch (error) {
+      handleError(error, this.logger, `Get series details (${id})`);
       return null;
     }
   }
 
-  private async _getMovie(id: string): Promise<TvdbMovieResult> {
-    const data: TvdbMovieResult = await this._getRequest("/movies/" + id);
-    return data;
-  }
-  private async _getSeries(id: string): Promise<TvdbSeriesResult> {
-    const data: TvdbSeriesResult = await this._getRequest("/series/" + id);
-    return data;
-  }
-
-  private async _getSeriesTranslation(
-    id: string,
-  ): Promise<TvdbSeriesTranslationResult> {
-    const data: TvdbSeriesTranslationResult = await this._getRequest(
-      `/series/${id}/translations/eng`,
-    );
-    return data;
-  }
-
-  private async _getRequest(
+  private async _getRequest<T>(
     endpoint: string,
     params: Record<string, any> = {},
-  ): Promise<any> {
+  ): Promise<T | null> {
     const token = await this._authenticate();
     const config: AxiosRequestConfig = {
       headers: {
@@ -155,33 +140,38 @@ class TVDBService extends BaseMeta {
         "Content-Type": "application/json",
         Accept: "application/json",
       },
-      params: params,
+      params,
     };
     const url = `${this.baseUrl}${endpoint}`;
     this.logger.log(`GET | ${url}`);
-    const data = await axiosGet(url, config);
-    return data;
+    return await axiosGet<T>(url, config);
   }
 
-  /**
-   * TVDB v4 requires a login to get a JWT token before making requests.
-   */
   private async _authenticate(): Promise<string> {
-    const tvdbTokenKey = `token:tvdb`;
-    const cacheToken = cache.get(tvdbTokenKey);
+    const tvdbTokenKey = "token:tvdb";
+    const cacheToken: string | null = cache.get(tvdbTokenKey);
     if (cacheToken) return cacheToken;
 
-    try {
-      const response = await axios.post(`${this.baseUrl}/login`, {
-        apikey: this.apiKey,
-      });
-      const token = response.data.data.token;
-      cache.set(tvdbTokenKey, token, 28 * 24 * 60 * 60 * 1000); // token 1 month
-      return token;
-    } catch (error: any) {
-      this.logger.error(`Auth failed | ${error.message}`);
-      throw new TvdbError("TVDB Authentication failed");
+    if (!this.authPromise) {
+      this.authPromise = (async () => {
+        try {
+          const response = await axios.post(
+            `${this.baseUrl}/login`,
+            { apikey: this.apiKey },
+            { timeout: 10000 },
+          );
+          const token: string = response.data.data.token;
+          cache.set(tvdbTokenKey, token, 28 * 24 * 60 * 60 * 1000);
+          return token;
+        } catch (error) {
+          handleError(error, this.logger, "Auth failed");
+          throw new TvdbError("TVDB Authentication failed");
+        } finally {
+          this.authPromise = null;
+        }
+      })();
     }
+    return this.authPromise;
   }
 }
 
