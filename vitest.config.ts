@@ -26,8 +26,14 @@ export default defineConfig({
       },
       {
         test: {
+          name: "lib",
+          include: ["./src/lib/*.test.ts"],
+        },
+      },
+      {
+        test: {
           name: "source",
-          include: ["./src/source/*.test.ts"],
+          include: ["./src/source/*.test.ts", "./src/source/poster/*.test.ts"],
         },
       },
       {

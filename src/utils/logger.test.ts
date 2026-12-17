@@ -26,6 +26,14 @@ describe("sanitizeUrl", () => {
     ).toBe(
       "https://api.ratingposterdb.com/[REDACTED]/imdb/poster-default/tt12345.jpg?fallback=true",
     );
+
+    expect(
+      sanitizeUrl(
+        "https://api.top-streaming.stream/tp-my-secret-key/imdb/poster-default/tt12345.jpg?fallback=true",
+      ),
+    ).toBe(
+      "https://api.top-streaming.stream/[REDACTED]/imdb/poster-default/tt12345.jpg?fallback=true",
+    );
   });
 });
 

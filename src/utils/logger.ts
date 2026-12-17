@@ -32,8 +32,11 @@ export function sanitizeUrl(rawUrl: string): string {
       parsed.username = "[REDACTED]";
       parsed.password = "";
     }
-    // Redact RPDB API key in path: /<apiKey>/imdb/...
-    if (parsed.hostname === "api.ratingposterdb.com") {
+    // Redact RPDB and Top Posters API key in path: /<apiKey>/...
+    if (
+      parsed.hostname === "api.ratingposterdb.com" ||
+      parsed.hostname === "api.top-streaming.stream"
+    ) {
       const segments = parsed.pathname.split("/");
       if (segments.length > 1 && segments[1]) {
         segments[1] = "[REDACTED]";

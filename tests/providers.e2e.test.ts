@@ -628,6 +628,67 @@ describe("Stremio Addon E2E — All Providers", () => {
       expect(fallback.status).toBe(200);
       expect(fallback.body.id).toBe("community.yastream");
     });
+
+    it("supports custom poster URL templates with base64url routing, cache isolation, and SSRF guard", async () => {
+      const customEnc1 = makeEncodedConfig({
+        catalog: [Provider.KISSKH],
+        stream: [Provider.KISSKH],
+        meta: true,
+        poster: "custom",
+        posterUrl:
+          "https://posters.example.com/{prefix}/{imdbId}/{tmdbId}/{tmdbType}.jpg?fallback=true&style=glass",
+      });
+      expect(customEnc1).not.toMatch(/[+/=]/);
+
+      const cat1 = await stremioJson(
+        `/${customEnc1}/catalog/series/kisskh.series.Korean.json`,
+      );
+      expect(cat1.status).toBe(200);
+      expect(cat1.body.metas[0].poster).toBe(
+        "https://posters.example.com/imdb/tt10919420/93405/tv.jpg?fallback=true&style=glass",
+      );
+      expect(mockAxiosHead).toHaveBeenCalledWith(
+        "https://posters.example.com/imdb/tt10919420/93405/tv.jpg?fallback=true&style=glass",
+        expect.objectContaining({
+          maxRedirects: 3,
+          beforeRedirect: expect.any(Function),
+        }),
+      );
+
+      // Different custom posterUrl gets an isolated catalog cache entry
+      const customEnc2 = makeEncodedConfig({
+        catalog: [Provider.KISSKH],
+        stream: [Provider.KISSKH],
+        meta: true,
+        poster: "custom",
+        posterUrl: "https://other.example.com/{id}.webp?v=2",
+      });
+      const cat2 = await stremioJson(
+        `/${customEnc2}/catalog/series/kisskh.series.Korean.json`,
+      );
+      expect(cat2.status).toBe(200);
+      expect(cat2.body.metas[0].poster).toBe(
+        "https://other.example.com/tt10919420.webp?v=2",
+      );
+
+      // Unsafe custom posterUrl falls back to TMDB/site poster without probing
+      mockAxiosHead.mockClear();
+      const unsafeEnc = makeEncodedConfig({
+        catalog: [Provider.KISSKH],
+        stream: [Provider.KISSKH],
+        meta: true,
+        poster: "custom",
+        posterUrl: "http://127.0.0.1/{id}.jpg",
+      });
+      const unsafeCat = await stremioJson(
+        `/${unsafeEnc}/catalog/series/kisskh.series.Korean.json`,
+      );
+      expect(unsafeCat.status).toBe(200);
+      expect(unsafeCat.body.metas[0].poster).toBe(
+        "https://image.tmdb.org/t/p/w500/squid-poster.jpg",
+      );
+      expect(mockAxiosHead).not.toHaveBeenCalled();
+    });
   });
 
   describe("Provider: KissKH", () => {

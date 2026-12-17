@@ -226,6 +226,8 @@ class ProviderService {
         const posterParam: PosterParam = {
           prefix: tmdbDetail.imdbId ? Prefix.IMDB : Prefix.TMDB,
           id: metaId,
+          imdbId: tmdbDetail.imdbId,
+          tmdbId: resolvedTmdbId,
           type,
           fallbackUrl: tmdbDetail.thumbnail || sitePoster,
         };

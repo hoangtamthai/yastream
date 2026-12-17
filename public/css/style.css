@@ -311,6 +311,7 @@ input[type="checkbox"].switch:focus-visible {
   bottom: 4vh;
   left: -13vw;
   z-index: 1;
+  overflow-wrap: anywhere;
 }
 .tooltip {
   position: relative;
@@ -336,11 +337,13 @@ input[type="checkbox"].switch:focus-visible {
 .radio-group {
   margin-top: var(--margin-md);
   display: flex;
+  flex-wrap: wrap;
   gap: var(--md);
 }
 .radio-card {
   cursor: pointer;
   flex: 1;
+  min-width: 7rem;
 }
 /* Hide the actual radio button */
 .radio-card input {
@@ -351,12 +354,31 @@ input[type="checkbox"].switch:focus-visible {
 }
 /* The "Card" UI */
 .card-content {
-  display: block;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  height: 100%;
   padding: var(--md) var(--md);
   border: 2px solid var(--secondary-foreground);
   border-radius: 8px;
   text-align: center;
   transition: all 0.2s ease;
+}
+
+.custom-poster-container .config-item {
+  align-items: center;
+}
+.poster-hint {
+  text-align: left;
+  color: var(--secondary-foreground);
+  font-size: var(--sm);
+  margin-left: var(--xs);
+}
+.input-error {
+  text-align: left;
+  color: #f87171;
+  font-size: var(--sm);
+  margin-left: var(--xs);
 }
 
 /* The Selected State */

@@ -152,6 +152,84 @@ const defaultConfig = JSON.parse(
   document.getElementById("defaultConfig").textContent,
 );
 const configKeys = Object.keys(defaultConfig);
+
+function encodeBase64Config(obj) {
+  const json = JSON.stringify(obj);
+  const bytes = new TextEncoder().encode(json);
+  let binary = "";
+  bytes.forEach((b) => {
+    binary += String.fromCharCode(b);
+  });
+  return btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
+function decodeBase64Config(str) {
+  const raw = str.includes("%") ? decodeURIComponent(str) : str;
+  let base64 = raw.replace(/-/g, "+").replace(/_/g, "/");
+  while (base64.length % 4) {
+    base64 += "=";
+  }
+  const binary = atob(base64);
+  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+  const json = new TextDecoder().decode(bytes);
+  return JSON.parse(json);
+}
+
+function validatePosterUrlTemplate(template) {
+  const trimmed = template.trim();
+  if (!trimmed) return "";
+  const sample = trimmed.replace(
+    /\{(id|imdbId|tmdbId|type|tmdbType|prefix)\}/g,
+    "test",
+  );
+  try {
+    const parsed = new URL(sample);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "Poster URL must start with http:// or https://";
+    }
+    if (parsed.username || parsed.password) {
+      return "Poster URL must not contain embedded credentials";
+    }
+    if (!parsed.hostname.includes(".")) {
+      return "Poster URL must use a valid public domain";
+    }
+    return "";
+  } catch {
+    return "Enter a valid Poster URL template";
+  }
+}
+
+function updateCustomPoster() {
+  const customRadio = document.getElementById("custom");
+  const container = document.getElementById("customPosterContainer");
+  const posterUrlInput = document.getElementById("posterUrl");
+  const errorEl = document.getElementById("posterUrlError");
+  if (!customRadio || !container) return;
+
+  if (customRadio.checked) {
+    container.style.display = "block";
+    if (posterUrlInput && errorEl) {
+      const error = validatePosterUrlTemplate(posterUrlInput.value);
+      if (error) {
+        errorEl.textContent = error;
+        errorEl.style.display = "block";
+      } else {
+        errorEl.textContent = "";
+        errorEl.style.display = "none";
+      }
+    }
+  } else {
+    container.style.display = "none";
+    if (errorEl) {
+      errorEl.textContent = "";
+      errorEl.style.display = "none";
+    }
+  }
+}
+
 // Configure
 document
   .getElementById("configureForm")
@@ -159,6 +237,13 @@ document
     e.preventDefault();
     updateManifestUrl();
   });
+
+const posterUrlInputEl = document.getElementById("posterUrl");
+if (posterUrlInputEl) {
+  posterUrlInputEl.addEventListener("input", () => {
+    updateManifestUrl();
+  });
+}
 
 function updateManifestUrl() {
   const config = {
@@ -168,6 +253,7 @@ function updateManifestUrl() {
   };
 
   updateCatalogs();
+  updateCustomPoster();
   let selectedCatalogs = [];
   catalogs.forEach((catalog) => {
     const tomSelect = getTomSelect(catalog);
@@ -210,10 +296,14 @@ function updateManifestUrl() {
   passwords.forEach((password) => {
     config[password.id] = password.value;
   });
+  if (config.poster === "custom") {
+    config.posterUrl = (config.posterUrl || "").trim();
+  } else {
+    config.posterUrl = "";
+  }
 
   console.log("config:", config);
-  const configJson = JSON.stringify(config);
-  const configBase64 = btoa(configJson);
+  const configBase64 = encodeBase64Config(config);
   const manifestUrl =
     window.location.origin + "/" + configBase64 + "/manifest.json";
   setInstallUrl(manifestUrl);
@@ -225,18 +315,21 @@ document.addEventListener("DOMContentLoaded", () => {
   const path = window.location.pathname;
   const match = path.match(/\/(.+)\/configure/);
   const hasConfig = match && match[1];
-  const config = hasConfig ? JSON.parse(atob(match[1])) : defaultConfig;
+  const config = hasConfig ? decodeBase64Config(match[1]) : defaultConfig;
   console.log("config:", config);
   try {
     Object.keys(config).forEach((key) => {
       const values = config[key];
       switch (key) {
         // radio type
-        case "poster":
+        case "poster": {
           const poster = config[key];
           const posterRadio = document.getElementById(poster);
-          posterRadio.checked = true;
+          if (posterRadio) {
+            posterRadio.checked = true;
+          }
           break;
+        }
         // checked type
         case "nsfw":
         case "info":
@@ -267,12 +360,16 @@ document.addEventListener("DOMContentLoaded", () => {
           });
           break;
         // text/password type
+        case "posterUrl":
         case "tbKey":
         case "mfpUrl":
-        case "mfpPass":
+        case "mfpPass": {
           const textInput = document.getElementById(key);
-          textInput.value = config[key];
+          if (textInput) {
+            textInput.value = config[key] || "";
+          }
           break;
+        }
         default:
           break;
       }

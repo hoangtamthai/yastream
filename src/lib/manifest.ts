@@ -13,6 +13,15 @@ import { formatError, Logger } from "../utils/logger.js";
 
 const logger = new Logger("CONFIG");
 
+export type PosterProvider = "rpdb" | "erdb" | "xrdb" | "custom";
+
+const VALID_POSTER_PROVIDERS = new Set<PosterProvider>([
+  "rpdb",
+  "erdb",
+  "xrdb",
+  "custom",
+]);
+
 export interface UserConfig {
   catalogs: string[];
   catalog: Provider[];
@@ -20,7 +29,8 @@ export interface UserConfig {
   nsfw: boolean;
   info: boolean;
   meta: boolean;
-  poster: "rpdb" | "erdb" | "xrdb";
+  poster: PosterProvider;
+  posterUrl: string;
   // Secret
   tbKey: string;
   mfpUrl: string;
@@ -75,6 +85,7 @@ export const defaultConfig: UserConfig = {
   info: false,
   meta: true,
   poster: "rpdb",
+  posterUrl: "",
   tbKey: "",
   mfpUrl: "",
   mfpPass: "",
@@ -92,12 +103,13 @@ export function cloneDefaultConfig(): UserConfig {
 }
 
 export function encodeConfig(config: UserConfig): string {
-  return Buffer.from(JSON.stringify(config), "utf-8").toString("base64");
+  return Buffer.from(JSON.stringify(config), "utf-8").toString("base64url");
 }
 
 export function decodeConfig(configBase64: string): UserConfig {
   try {
-    const decoded = Buffer.from(configBase64, "base64").toString("utf-8");
+    const normalized = configBase64.replace(/-/g, "+").replace(/_/g, "/");
+    const decoded = Buffer.from(normalized, "base64").toString("utf-8");
     logger.debug(`Config | ${decoded}`);
     const parsed = JSON.parse(decoded) as Partial<UserConfig>;
     const base = cloneDefaultConfig();
@@ -112,6 +124,14 @@ export function decodeConfig(configBase64: string): UserConfig {
         : base.stream,
       catalogs: Array.isArray(parsed.catalogs) ? parsed.catalogs : base.catalogs,
       meta: parsed.meta ?? base.meta,
+      poster:
+        parsed.poster && VALID_POSTER_PROVIDERS.has(parsed.poster)
+          ? parsed.poster
+          : base.poster,
+      posterUrl:
+        typeof parsed.posterUrl === "string"
+          ? parsed.posterUrl.trim()
+          : base.posterUrl,
     };
     return config;
   } catch (error) {

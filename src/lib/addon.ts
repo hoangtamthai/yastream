@@ -362,7 +362,11 @@ export async function buildCatalogHandler(
   try {
     const { id, type } = args;
     const { skip, search } = args.extra;
-    const catalogKey = `catalog:${type}:${id}:${skip}:${search}:${config.nsfw}:${config.poster}:${config.meta}`;
+    const posterKey =
+      config.poster === "custom" && config.posterUrl
+        ? `custom:${hashMD5(config.posterUrl)}`
+        : config.poster;
+    const catalogKey = `catalog:${type}:${id}:${skip}:${search}:${config.nsfw}:${posterKey}:${config.meta}`;
     const cacheCatalog = cache.get(catalogKey);
     if (cacheCatalog) return cacheCatalog;
 

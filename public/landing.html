@@ -268,6 +268,31 @@
                             <br>XRDB
                         </span>
                     </label>
+                    <label class="radio-card">
+                        <input class="radio" type="radio" name="poster" id="custom" value="custom" />
+                        <span class="card-content">Custom
+                            <br>URL
+                        </span>
+                    </label>
+                </div>
+                <div id="customPosterContainer" class="custom-poster-container" style="display: none;">
+                    <div class="config-item">
+                        <label for="posterUrl">Poster URL</label>
+                        <div class="tooltip">
+                            <svg class="icon">
+                                <use href="/icons.svg#info"></use>
+                            </svg>
+                            <div class="tooltip-text">
+                                <p>- Placeholders: <b>{id}</b>, <b>{imdbId}</b>, <b>{tmdbId}</b>, <b>{type}</b>, <b>{tmdbType}</b>, <b>{prefix}</b></p>
+                                <p>- Example: https://api.ratingposterdb.com/YOUR_KEY/imdb/poster-default/{imdbId}.jpg?fallback=true</p>
+                            </div>
+                        </div>
+                        <span class="input-text">
+                            <input placeholder="https://example.com/poster/{id}.jpg" id="posterUrl" type="text" autocomplete="off">
+                        </span>
+                    </div>
+                    <p class="poster-hint">Placeholders: {id}, {imdbId}, {tmdbId}, {type}, {tmdbType}, {prefix}</p>
+                    <p id="posterUrlError" class="input-error" style="display: none;"></p>
                 </div>
             </section>
             <section id="secret" class="configure">
