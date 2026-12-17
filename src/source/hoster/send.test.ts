@@ -1,41 +1,44 @@
-import { describe, expect, it } from "vitest";
-import { postFlareSolverr } from "../../utils/browser/flaresolverr.js";
-import { postRedirectedUrlCDP } from "../../utils/browser/puppeteer.js";
-import { getSendDownloadUrl } from "./send.js";
-import { defaultConfig } from "../../lib/manifest.js";
+import { describe, expect, it, vi } from "vitest";
+import { cloneDefaultConfig } from "../../lib/manifest.js";
+
+vi.mock("../../utils/browser/puppeteer.js", () => ({
+  postRedirectedUrlCDP: vi.fn(),
+}));
+
+const { postRedirectedUrlCDP } = await import(
+  "../../utils/browser/puppeteer.js"
+);
+const { getSendDownloadUrl } = await import("./send.js");
 
 describe("Send Hoster", () => {
-  it("get send stream url", async () => {
-    const urls = await getSendDownloadUrl(
-      "https://send.now/y52ejnt1f6bb",
-      defaultConfig,
+  it("submits download2 form via CDP and wraps with MediaFlowProxy when configured", async () => {
+    vi.mocked(postRedirectedUrlCDP).mockResolvedValueOnce(
+      "https://cdn.send.now/video.mkv",
     );
-    console.log("urls", urls);
-    expect(urls).not.toBeNull();
-  }, 10000);
-  it.skip("get send with post", async () => {
-    try {
-      const postData =
-        "op=download2&id=i8i27stly28q&rand=&referer=&download_a=CONTINUE";
-      const data = await postFlareSolverr(
-        "https://send.now",
-        "send",
-        3,
-        postData,
-      );
-      if (!data) return;
 
-      console.log("data", data);
-      const streamUrl = await postRedirectedUrlCDP(
-        "https://send.now/",
-        postData,
-        data.solution?.cookies,
-        data.solution?.userAgent,
-      );
-      console.log("res", streamUrl);
-      expect(streamUrl).not.toBeNull();
-    } catch (error) {
-      console.log("error", error);
-    }
-  }, 10000);
+    const config = cloneDefaultConfig();
+    config.mfpUrl = "https://mfp.example.com";
+    config.mfpPass = "secret";
+
+    const url = await getSendDownloadUrl(
+      "https://send.now/y52ejnt1f6bb",
+      config,
+    );
+
+    expect(postRedirectedUrlCDP).toHaveBeenCalledWith(
+      "https://send.cm/",
+      "op=download2&id=y52ejnt1f6bb&rand=&referer=&download_a=CONTINUE",
+    );
+    expect(url).toContain("https://mfp.example.com");
+    expect(url).toContain(encodeURIComponent("https://cdn.send.now/video.mkv"));
+  });
+
+  it("returns empty string when CDP does not yield a redirected URL", async () => {
+    vi.mocked(postRedirectedUrlCDP).mockResolvedValueOnce("");
+    const url = await getSendDownloadUrl(
+      "https://send.now/y52ejnt1f6bb",
+      cloneDefaultConfig(),
+    );
+    expect(url).toBe("");
+  });
 });

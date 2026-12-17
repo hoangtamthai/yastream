@@ -1,12 +1,35 @@
 import { describe, expect, it } from "vitest";
-import { getPixeldrainDownloadUrl as getPixeldrainStreamUrl } from "./pixeldrain.js";
+import { getHosterFromUrl, Hoster, isHosterUrl } from "./hoster.js";
+import {
+  filterPixeldrainUrls,
+  getPixeldrainDownloadUrl,
+} from "./pixeldrain.js";
 
 describe("Pixeldrain Hoster", () => {
-  it("get pixeldrain stream url", async () => {
-    const urls = await getPixeldrainStreamUrl(
-      "https://pixeldrain.com/u/wimmXq88",
+  it("converts a pixeldrain share URL to its direct API file URL", () => {
+    expect(getPixeldrainDownloadUrl("https://pixeldrain.com/u/wimmXq88")).toBe(
+      "https://pixeldrain.com/api/file/wimmXq88",
     );
-    console.log("urls", urls);
-    expect(urls).not.toBeNull();
-  }, 10000);
+    expect(
+      getPixeldrainDownloadUrl("https://pixeldrain.com/u/wimmXq88/"),
+    ).toBe("https://pixeldrain.com/api/file/wimmXq88");
+  });
+
+  it("filters only genuine pixeldrain host URLs", () => {
+    const filtered = filterPixeldrainUrls([
+      "https://pixeldrain.com/u/abc123",
+      "https://evil-pixeldrain.com/u/spoof",
+      "https://gofile.io/d/xyz",
+    ]);
+    expect(filtered).toEqual(["https://pixeldrain.com/u/abc123"]);
+  });
+
+  it("identifies hoster types accurately", () => {
+    expect(getHosterFromUrl("https://pixeldrain.com/u/abc")).toBe(
+      Hoster.PIXELDRAIN,
+    );
+    expect(getHosterFromUrl("https://gofile.io/d/abc")).toBe(Hoster.GOFILE);
+    expect(getHosterFromUrl("https://send.now/abc")).toBe(Hoster.SEND);
+    expect(isHosterUrl("https://example.com/file")).toBe(false);
+  });
 });

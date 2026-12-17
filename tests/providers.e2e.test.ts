@@ -1,0 +1,1029 @@
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  cloneDefaultConfig,
+  encodeConfig,
+  UserConfig,
+} from "../src/lib/manifest.js";
+import { Provider } from "../src/source/provider.js";
+import { cache } from "../src/utils/cache.js";
+
+// ── Network boundary mocks (providers, addon handlers, and Hono router are REAL) ──
+const {
+  mockAxiosGet,
+  mockAxiosPost,
+  mockAxiosHead,
+  mockGetFlareSolverr,
+  mockVidboltGet,
+  mockRawAxiosPost,
+} = vi.hoisted(() => ({
+  mockAxiosGet: vi.fn(),
+  mockAxiosPost: vi.fn(),
+  mockAxiosHead: vi.fn(),
+  mockGetFlareSolverr: vi.fn(),
+  mockVidboltGet: vi.fn(),
+  mockRawAxiosPost: vi.fn(),
+}));
+
+vi.mock("axios", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("axios")>();
+  const create = vi.fn((...args: Parameters<typeof actual.default.create>) => {
+    const instance = actual.default.create(...args);
+    instance.get = mockVidboltGet as typeof instance.get;
+    return instance;
+  });
+  return {
+    ...actual,
+    default: {
+      ...actual.default,
+      create,
+      post: mockRawAxiosPost,
+    },
+  };
+});
+
+vi.mock("../src/utils/axios.js", () => ({
+  axiosGet: mockAxiosGet,
+  axiosPost: mockAxiosPost,
+  axiosHead: mockAxiosHead,
+  selectKisskhUrl: () => "https://kisskh.co",
+}));
+
+vi.mock("../src/utils/browser/flaresolverr.js", () => ({
+  getFlareSolverr: mockGetFlareSolverr,
+  postFlareSolverr: vi.fn(),
+  sendFlareSolverr: vi.fn(),
+}));
+
+const { default: stremio } = await import("../src/api/router/stremio.js");
+const { stopCronJob } = await import("../src/service/job/job.js");
+
+// ── Realistic upstream fixture router ─────────────────────────────────────────
+const KISSKH_INDEX_HTML = `<html><head><script src="common.12345.js"></script></head></html>`;
+const KISSKH_COMMON_JS = `function _0x54b991(id) { return "mock-kkey-" + id; }`;
+
+const TMDB_SQUID_GAME = {
+  id: 93405,
+  name: "Squid Game",
+  original_name: "오징어 게임",
+  overview: "Hundreds of cash-strapped players compete in children's games.",
+  first_air_date: "2021-09-17",
+  poster_path: "/squid-poster.jpg",
+  backdrop_path: "/squid-backdrop.jpg",
+  external_ids: { imdb_id: "tt10919420", tvdb_id: 383275 },
+  images: {
+    logos: [{ iso_639_1: "en", file_path: "/squid-logo.png" }],
+    backdrops: [{ iso_639_1: "en", file_path: "/squid-backdrop.jpg" }],
+  },
+};
+
+function setupUpstreamFixtures() {
+  mockAxiosHead.mockResolvedValue(true);
+
+  mockRawAxiosPost.mockImplementation(async (url: string) => {
+    if (url.includes("api4.thetvdb.com/v4/login")) {
+      return { data: { data: { token: "mock-tvdb-token" } } };
+    }
+    throw new Error(`Unexpected axios.post: ${url}`);
+  });
+
+  mockVidboltGet.mockImplementation(async (url: string) => {
+    if (url.includes("vidbolt.pro/embed/")) {
+      return {
+        data: `<html><script>window.__vbTok="mock-vb-token";</script></html>`,
+        headers: { "set-cookie": ["vb_sess=abc123; Path=/; HttpOnly"] },
+      };
+    }
+    if (url.includes("vidbolt.pro/api/resolve")) {
+      return {
+        data: {
+          stream: {
+            server: "vidbolt",
+            sources: [
+              {
+                url: "https://proxy.vidbolt.xyz/m/mock-stream.m3u8",
+                quality: "1080p",
+                language: "en",
+              },
+            ],
+          },
+        },
+        headers: {},
+      };
+    }
+    throw new Error(`Unexpected vidboltClient.get: ${url}`);
+  });
+
+  mockGetFlareSolverr.mockImplementation(async (url: string) => {
+    if (url.includes("mkvdrama.net/781538-perfect-crown")) {
+      return {
+        status: "ok",
+        message: "ok",
+        solution: {
+          url,
+          status: 200,
+          headers: {},
+          cookies: [],
+          userAgent: "mock-ua",
+          response: `
+            <html>
+              <head>
+                <title>Perfect Crown at mkvdrama</title>
+                <meta property="og:image" content="https://img.example/perfect-crown.jpg" />
+              </head>
+              <body>
+                <h1>Perfect Crown</h1>
+                <time>2026-04-01</time>
+                <div class="entry-content"><p>A royal drama.</p></div>
+                <div class="soraddlx">
+                  <h3>Episode 1 - 2</h3>
+                  <div class="soraurlx">
+                    <strong>1080p</strong>
+                    <a href="/go/crown-1080p">Link 1</a>
+                  </div>
+                </div>
+              </body>
+            </html>
+          `,
+        },
+      };
+    }
+    return null;
+  });
+
+  mockAxiosGet.mockImplementation(async (url: string) => {
+    // ── TMDB ──
+    if (url.includes("api.tmdb.org/3/find/tt10919420")) {
+      return { movie_results: [], tv_results: [TMDB_SQUID_GAME] };
+    }
+    if (url.includes("api.tmdb.org/3/tv/93405")) {
+      return TMDB_SQUID_GAME;
+    }
+    if (url.includes("api.tmdb.org/3/search/tv")) {
+      return { results: [TMDB_SQUID_GAME] };
+    }
+
+    // ── TVDB ──
+    if (url.includes("api4.thetvdb.com/v4/series/383275/translations/eng")) {
+      return {
+        data: {
+          id: 383275,
+          name: "Squid Game",
+          year: "2021",
+          lang: "eng",
+          alias: [],
+          overview: TMDB_SQUID_GAME.overview,
+        },
+      };
+    }
+    if (url.includes("api4.thetvdb.com/v4/series/383275")) {
+      return {
+        data: {
+          id: 383275,
+          name: "Squid Game",
+          aliases: [{ language: "eng", name: "Squid Game" }],
+          firstAired: "2021-09-17",
+          image: "https://artworks.thetvdb.com/squid.jpg",
+          year: "2021",
+          overview: TMDB_SQUID_GAME.overview,
+        },
+      };
+    }
+
+    // ── KissKH ──
+    if (url.includes("kisskh.co/index.html")) return KISSKH_INDEX_HTML;
+    if (url.includes("kisskh.co/common.12345.js")) return KISSKH_COMMON_JS;
+    if (url.includes("kisskh.co/api/DramaList/List")) {
+      return {
+        data: [
+          {
+            id: 9001,
+            title: "Squid Game",
+            thumbnail: "https://kisskh.co/img/9001.jpg",
+            episodesCount: 9,
+          },
+        ],
+      };
+    }
+    if (url.includes("kisskh.co/api/DramaList/Search")) {
+      return [
+        {
+          id: 9001,
+          title: "Squid Game",
+          thumbnail: "https://kisskh.co/img/9001.jpg",
+          episodesCount: 9,
+        },
+      ];
+    }
+    if (url.includes("kisskh.co/api/DramaList/Drama/9001")) {
+      return {
+        id: 9001,
+        title: "Squid Game",
+        description: "Cash-strapped players compete.",
+        releaseDate: "2021-09-17T00:00:00",
+        thumbnail: "https://kisskh.co/img/9001.jpg",
+        type: "TVSeries",
+        country: "South Korea",
+        status: "Completed",
+        episodesCount: 2,
+        episodes: [
+          { id: 90012, number: 2, sub: 1 },
+          { id: 90011, number: 1, sub: 1 },
+        ],
+      };
+    }
+    if (url.includes("kisskh.co/api/DramaList/Episode/90011.png")) {
+      return {
+        Video: "https://cdn.kisskh.example/squid-ep1.m3u8",
+        ThirdParty: "",
+        Type: 0,
+      };
+    }
+    if (url.includes("kisskh.co/api/Sub/90011")) {
+      return [
+        {
+          src: "https://sub.kisskh.example/90011-en.srt",
+          label: "English",
+          land: "en",
+          default: true,
+        },
+        {
+          src: "https://sub.kisskh.example/90011-vi.txt",
+          label: "Vietnamese",
+          land: "vi",
+          default: false,
+        },
+      ];
+    }
+    if (url.includes("sub.kisskh.example/90011-vi.txt")) {
+      return "1\n00:00:01,000 --> 00:00:03,000\nHello\n";
+    }
+
+    // ── OneTouchTV ──
+    if (url.includes("api3.devcorp.me/vod/home")) {
+      return {
+        result: {
+          recents: [
+            {
+              id: "101-squid-game-2021",
+              title: "Squid Game (2021)",
+              image: "https://img.devcorp.example/101.jpg",
+              year: "2021",
+              country: "korean",
+              type: "TV Series",
+            },
+          ],
+        },
+      };
+    }
+    if (url.includes("api3.devcorp.me/vod/top")) {
+      return {
+        result: {
+          day: [
+            {
+              id: "101-squid-game-2021",
+              title: "Squid Game (2021)",
+              image: "https://img.devcorp.example/101.jpg",
+              year: "2021",
+              country: "South Korea",
+              type: "TV Series",
+            },
+          ],
+        },
+      };
+    }
+    if (url.includes("api3.devcorp.me/vod/search")) {
+      return {
+        result: [
+          {
+            id: "101-squid-game-2021",
+            title: "Squid Game (2021)",
+            image: "https://img.devcorp.example/101.jpg",
+            year: "2021",
+            country: "South Korea",
+            type: "TV Series",
+          },
+        ],
+      };
+    }
+    if (url.includes("api3.devcorp.me/vod/101-squid-game-2021/episode/")) {
+      return {
+        result: {
+          sources: [
+            {
+              url: "https://cdn.onetouchtv.example/ep1/master.mpd",
+              type: "dash",
+              headers: {
+                "user-agent": "Dalvik/2.1.0",
+                connection: "keep-alive",
+                referer: "https://cdn.onetouchtv.example/",
+              },
+            },
+          ],
+          track: [
+            {
+              file: "https://sub.onetouchtv.example/en.vtt",
+              name: "English",
+            },
+          ],
+        },
+      };
+    }
+    if (url.includes("api3.devcorp.me/vod/101-squid-game-2021")) {
+      return {
+        result: {
+          id: "101-squid-game-2021",
+          title: "Squid Game (2021)",
+          description: "Survival drama.",
+          image: "https://img.devcorp.example/101.jpg",
+          year: "2021",
+          country: "South Korea",
+          genres: ["Thriller"],
+          episodes: [
+            {
+              id: "ep1",
+              identifier: "101-squid-game-2021",
+              episode: "1",
+              playId: "1",
+              createdAt: "2021-09-17T00:00:00Z",
+            },
+            {
+              id: "ep2",
+              identifier: "101-squid-game-2021",
+              episode: "2",
+              playId: "2",
+              createdAt: "2021-09-18T00:00:00Z",
+            },
+          ],
+        },
+      };
+    }
+
+    // ── AsianTV ──
+    if (url.includes("asiantv1.lol/api/movies/555")) {
+      return {
+        movie: {
+          id: "555",
+          title: "Squid Game",
+          englishTitle: "Squid Game",
+          year: 2021,
+          type: "series",
+          poster: "/posters/555.jpg",
+          backdrop: "/backdrops/555.jpg",
+          description: "Korean survival thriller.",
+          categories: ["Thriller", "Drama"],
+          episodes: [
+            { id: 55502, name: "02" },
+            { id: 55501, name: "01" },
+          ],
+        },
+      };
+    }
+    if (url.includes("asiantv1.lol/api/movies")) {
+      return {
+        movies: [
+          {
+            id: "555",
+            title: "Squid Game",
+            englishTitle: "Squid Game",
+            year: 2021,
+            type: "series",
+            poster: "/posters/555.jpg",
+            backdrop: "/backdrops/555.jpg",
+          },
+        ],
+      };
+    }
+    if (url.includes("asiantv1.lol/api/episodes/55501")) {
+      return {
+        episode: {
+          id: 55501,
+          servers: [{ eId: 88001, langName: "English Sub" }],
+        },
+      };
+    }
+    if (url.includes("asiantv1.lol/api/ep/88001")) {
+      return [
+        {
+          name: "Embed (not playable)",
+          videourl: "https://embed.example/drive/1.html",
+          videotype: 1,
+        },
+        {
+          name: "CDN #1",
+          videourl: "https://cdn.asiantv.example/squid-ep1.m3u8",
+          videotype: 2,
+        },
+      ];
+    }
+
+    // ── Kissbae ──
+    if (url.includes("kissbae.com/browse")) {
+      return `
+        <div class="cards-grid-wrapper">
+          <div class="sw-item">
+            <div class="v-thumbnail">
+              <div><img alt="Squid Game" src="/images/posters/squid-game-93405.webp"/></div>
+            </div>
+            <div class="info">
+              <h4 class="item-title lim-1">
+                <a class="kb-card-link" title="Squid Game" href="/movie/squid-game-93405">Squid Game</a>
+              </h4>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    if (url.includes("kissbae.com/api/search")) {
+      return {
+        results: [
+          {
+            slug: "squid-game-93405",
+            title: "Squid Game",
+            posterPath: "/images/posters/squid-game-93405.webp",
+            type: "TV_SHOW",
+            year: 2021,
+          },
+        ],
+      };
+    }
+    if (url.includes("kissbae.com/movie/squid-game-93405")) {
+      return `
+        <html><head>
+          <script type="application/ld+json">
+            {"@graph":[{"@type":"TVSeries","name":"Squid Game","description":"Survival drama","image":["/images/posters/squid.webp","/images/backdrops/squid.webp"],"datePublished":"2021-09-17","genre":["Thriller"]}]}
+          </script>
+        </head></html>
+      `;
+    }
+    if (url.includes("kissbae.com/watch/squid-game-93405")) {
+      return `
+        <html><body>
+          <a href="/watch/squid-game-93405" class="item">Ep 1</a>
+          <a href="/watch/squid-game-93405?ep=2" class="item">Ep 2</a>
+          <iframe src="https://vidbolt.pro/embed/tv/93405/1/1?autoPlay=true"></iframe>
+        </body></html>
+      `;
+    }
+    if (url.includes("api.thesubtitledb.org/v1/by-tmdb/tv/93405")) {
+      return {
+        subtitles: {
+          items: [
+            {
+              id: 777,
+              language: "en",
+              download_url: "https://api.thesubtitledb.org/get/777",
+            },
+          ],
+        },
+      };
+    }
+
+    // ── iDrama ──
+    if (
+      url.includes("idramahd.com/page/") ||
+      url.includes("idramahd.com/?s=")
+    ) {
+      return `
+        <article class="hitmag-post">
+          <div class="archive-thumb"><img src="https://img.idrama.example/khmer.jpg" /></div>
+          <h3 class="entry-title"><a href="https://www.idramahd.com/khmer-drama/">Khmer Drama</a></h3>
+        </article>
+      `;
+    }
+    if (url.includes("idramahd.com/khmer-drama")) {
+      return `
+        <html>
+          <head><meta property="og:image" content="https://img.idrama.example/khmer.jpg" /></head>
+          <body>
+            <h1 class="entry-title">Khmer Drama</h1>
+            <div id="player" data-post-id="4857576768249632109"></div>
+            <p>Khmer dubbed series.</p>
+          </body>
+        </html>
+      `;
+    }
+    if (url.includes("blogger.com/feeds/") && url.includes("4857576768249632109")) {
+      return {
+        entry: {
+          title: { $t: "Khmer Drama" },
+          published: { $t: "2026-01-10T00:00:00Z" },
+          media$thumbnail: { url: "https://img.idrama.example/khmer.jpg" },
+          content: {
+            $t: `Episode 1: https://cdn.idrama.example/2026/0110/ep1.mp4 Episode 2: https://cdn.idrama.example/2026/0111/ep2.mp4`,
+          },
+        },
+      };
+    }
+
+    // ── KKPhim ──
+    if (url.includes("phimapi.com/tmdb/tv/93405")) {
+      return {
+        status: true,
+        movie: {
+          name: "Trò Chơi Con Mực",
+          origin_name: "Squid Game",
+          slug: "tro-choi-con-muc",
+          poster_url: "https://phimimg.com/squid.jpg",
+          year: 2021,
+        },
+        episodes: [
+          {
+            server_data: [
+              {
+                name: "Tập 01",
+                slug: "tap-01",
+                link_m3u8: "https://cdn.kkphim.example/sub/ep1.m3u8",
+              },
+            ],
+          },
+          {
+            server_data: [
+              {
+                name: "Tập 01",
+                slug: "tap-01",
+                link_m3u8: "https://cdn.kkphim.example/dub/ep1.m3u8",
+              },
+            ],
+          },
+        ],
+      };
+    }
+
+    // ── MKVDrama ──
+    if (
+      url.includes("mkvdrama.net/titles") ||
+      url.includes("mkvdrama.net/search")
+    ) {
+      return `
+        <article class="bs">
+          <a class="tip" title="Perfect Crown (2026)" href="/781538-perfect-crown/">
+            <img src="https://img.example/perfect-crown.jpg" />
+            <span class="country">South Korea</span>
+            <span class="typez">Drama</span>
+          </a>
+        </article>
+      `;
+    }
+
+    return null;
+  });
+}
+
+let ipCounter = 1;
+async function stremioJson<T = any>(path: string, ip?: string) {
+  const clientIp = ip ?? `10.99.0.${++ipCounter}`;
+  const res = await stremio.request(path, {
+    headers: { "x-forwarded-for": clientIp },
+  });
+  const body = (await res.json()) as T;
+  return { status: res.status, headers: res.headers, body };
+}
+
+function makeEncodedConfig(overrides: Partial<UserConfig>): string {
+  const cfg = cloneDefaultConfig();
+  Object.assign(cfg, overrides);
+  return encodeConfig(cfg);
+}
+
+describe("Stremio Addon E2E — All Providers", () => {
+  beforeEach(() => {
+    cache.clearAll();
+    vi.clearAllMocks();
+    setupUpstreamFixtures();
+  });
+
+  afterAll(() => {
+    stopCronJob();
+  });
+
+  describe("Manifest & Config", () => {
+    it("serves default manifest and respects custom provider & meta toggles", async () => {
+      const def = await stremioJson("/manifest.json");
+      expect(def.status).toBe(200);
+      expect(def.body.id).toBe("community.yastream");
+      expect(def.body.resources).toContain("catalog");
+      expect(def.body.resources).toContain("stream");
+      expect(def.body.resources).toContain("subtitles");
+
+      const noMetaEnc = makeEncodedConfig({
+        catalog: [Provider.ASIANTV],
+        stream: [Provider.KKPHIM],
+        meta: false,
+      });
+      const custom = await stremioJson(`/${noMetaEnc}/manifest.json`);
+      expect(custom.status).toBe(200);
+      expect(
+        custom.body.catalogs.every((c: { id: string }) =>
+          c.id.startsWith("asiantv."),
+        ),
+      ).toBe(true);
+      expect(
+        custom.body.resources.some(
+          (r: unknown) =>
+            r === "meta" || (typeof r === "object" && (r as any)?.name === "meta"),
+        ),
+      ).toBe(false);
+
+      const fallback = await stremioJson("/!!!invalid-base64!!!/manifest.json");
+      expect(fallback.status).toBe(200);
+      expect(fallback.body.id).toBe("community.yastream");
+    });
+  });
+
+  describe("Provider: KissKH", () => {
+    it("runs catalog, search, meta, stream, subtitles, and subtitle SSRF guard", async () => {
+      const enc = makeEncodedConfig({
+        catalog: [Provider.KISSKH],
+        stream: [Provider.KISSKH],
+        meta: true,
+        info: false,
+      });
+
+      const cat = await stremioJson(
+        `/${enc}/catalog/series/kisskh.series.Korean.json`,
+      );
+      expect(cat.status).toBe(200);
+      expect(cat.body.metas.length).toBeGreaterThan(0);
+      expect(cat.body.metas[0].id).toBe("kisskh:9001");
+
+      // meta: false should prefer IMDb IDs on catalog previews
+      const noMetaEnc = makeEncodedConfig({
+        catalog: [Provider.KISSKH],
+        stream: [Provider.KISSKH],
+        meta: false,
+      });
+      const imdbCat = await stremioJson(
+        `/${noMetaEnc}/catalog/series/kisskh.series.Korean.json`,
+      );
+      expect(imdbCat.body.metas[0].id).toBe("tt10919420");
+
+      const search = await stremioJson(
+        `/${enc}/catalog/series/kisskh.series.Search/search=Squid%20Game.json`,
+      );
+      expect(search.status).toBe(200);
+      expect(search.body.metas[0].name).toBe("Squid Game");
+
+      const meta = await stremioJson(`/${enc}/meta/series/kisskh:9001.json`);
+      expect(meta.status).toBe(200);
+      expect(meta.body.meta.name).toBe("Squid Game");
+      expect(meta.body.meta.videos).toHaveLength(2);
+
+      const stream = await stremioJson(
+        `/${enc}/stream/series/kisskh:9001:1:1.json`,
+      );
+      expect(stream.status).toBe(200);
+      expect(stream.body.streams).toHaveLength(1);
+      expect(stream.body.streams[0].url).toBe(
+        "https://cdn.kisskh.example/squid-ep1.m3u8",
+      );
+
+      const subs = await stremioJson(
+        `/${enc}/subtitles/series/kisskh:9001:1:1.json`,
+      );
+      expect(subs.status).toBe(200);
+      expect(subs.body.subtitles.length).toBeGreaterThanOrEqual(2);
+      expect(
+        subs.body.subtitles.some((s: { url: string }) =>
+          s.url.includes("/subtitle/"),
+        ),
+      ).toBe(true);
+
+      // SSRF protection on /subtitle/*
+      const ssrfLocal = await stremio.request(
+        "/subtitle/http://127.0.0.1:8080/internal.srt",
+        { headers: { "x-forwarded-for": "10.99.9.1" } },
+      );
+      expect(ssrfLocal.status).toBe(400);
+
+      const ssrfMeta = await stremio.request(
+        "/subtitle/http://169.254.169.254/latest/meta-data/",
+        { headers: { "x-forwarded-for": "10.99.9.2" } },
+      );
+      expect(ssrfMeta.status).toBe(400);
+    });
+  });
+
+  describe("Provider: OneTouchTV", () => {
+    it("runs catalog (Korean & Popular), search, meta, stream, and subtitles", async () => {
+      const enc = makeEncodedConfig({
+        catalog: [Provider.ONETOUCHTV],
+        catalogs: [
+          "onetouchtv.series.Korean",
+          "onetouchtv.series.Popular",
+          "onetouchtv.series.Search",
+        ],
+        stream: [Provider.ONETOUCHTV],
+        meta: true,
+        info: false,
+      });
+
+      const cat = await stremioJson(
+        `/${enc}/catalog/series/onetouchtv.series.Korean.json`,
+      );
+      expect(cat.status).toBe(200);
+      expect(cat.body.metas[0].id).toBe("onetouchtv:101-squid-game-2021");
+
+      const pop = await stremioJson(
+        `/${enc}/catalog/series/onetouchtv.series.Popular.json`,
+      );
+      expect(pop.status).toBe(200);
+      expect(pop.body.metas).toHaveLength(1);
+
+      const search = await stremioJson(
+        `/${enc}/catalog/series/onetouchtv.series.Search/search=Squid%20Game.json`,
+      );
+      expect(search.status).toBe(200);
+      expect(search.body.metas).toHaveLength(1);
+
+      const meta = await stremioJson(
+        `/${enc}/meta/series/onetouchtv:101-squid-game-2021.json`,
+      );
+      expect(meta.status).toBe(200);
+      expect(meta.body.meta.videos).toHaveLength(2);
+
+      const stream = await stremioJson(
+        `/${enc}/stream/series/onetouchtv:101-squid-game-2021:1:1.json`,
+      );
+      expect(stream.status).toBe(200);
+      expect(stream.body.streams).toHaveLength(1);
+      expect(stream.body.streams[0].url).toBe(
+        "https://cdn.onetouchtv.example/ep1/master.mpd",
+      );
+      // Hop-by-hop "connection" header stripped, canonicalized request headers preserved
+      expect(
+        stream.body.streams[0].behaviorHints?.proxyHeaders?.request,
+      ).toEqual({
+        "User-Agent": "Dalvik/2.1.0",
+        Referer: "https://cdn.onetouchtv.example/",
+      });
+
+      const subs = await stremioJson(
+        `/${enc}/subtitles/series/onetouchtv:101-squid-game-2021:1:1.json`,
+      );
+      expect(subs.status).toBe(200);
+      expect(subs.body.subtitles).toHaveLength(1);
+      expect(subs.body.subtitles[0].url).toBe(
+        "https://sub.onetouchtv.example/en.vtt",
+      );
+    });
+  });
+
+  describe("Provider: AsianTV", () => {
+    it("runs catalog, search, meta (sorted episodes), and stream (playable mirrors only)", async () => {
+      const enc = makeEncodedConfig({
+        catalog: [Provider.ASIANTV],
+        stream: [Provider.ASIANTV],
+        meta: true,
+        info: false,
+      });
+
+      const cat = await stremioJson(
+        `/${enc}/catalog/series/asiantv.series.Korean.json`,
+      );
+      expect(cat.status).toBe(200);
+      expect(cat.body.metas[0].id).toBe("asiantv:555");
+
+      const search = await stremioJson(
+        `/${enc}/catalog/series/asiantv.series.Search/search=Squid%20Game.json`,
+      );
+      expect(search.status).toBe(200);
+      expect(search.body.metas).toHaveLength(1);
+
+      const meta = await stremioJson(`/${enc}/meta/series/asiantv:555.json`);
+      expect(meta.status).toBe(200);
+      expect(meta.body.meta.videos).toHaveLength(2);
+      expect(meta.body.meta.videos[0].title).toContain("01");
+      expect(meta.body.meta.videos[1].title).toContain("02");
+
+      const stream = await stremioJson(
+        `/${enc}/stream/series/asiantv:555:1:1.json`,
+      );
+      expect(stream.status).toBe(200);
+      expect(stream.body.streams).toHaveLength(1);
+      expect(stream.body.streams[0].url).toBe(
+        "https://cdn.asiantv.example/squid-ep1.m3u8",
+      );
+    });
+  });
+
+  describe("Provider: Kissbae", () => {
+    it("runs catalog (new card HTML), search, meta, stream (vidbolt), and subtitles", async () => {
+      const enc = makeEncodedConfig({
+        catalog: [Provider.KISSBAE],
+        stream: [Provider.KISSBAE],
+        meta: true,
+        info: false,
+      });
+
+      const cat = await stremioJson(
+        `/${enc}/catalog/series/kissbae.series.Korean.json`,
+      );
+      expect(cat.status).toBe(200);
+      expect(cat.body.metas).toHaveLength(1);
+      expect(cat.body.metas[0].id).toBe("kissbae:squid-game-93405");
+
+      const search = await stremioJson(
+        `/${enc}/catalog/series/kissbae.series.Search/search=Squid%20Game.json`,
+      );
+      expect(search.status).toBe(200);
+      expect(search.body.metas).toHaveLength(1);
+
+      const meta = await stremioJson(
+        `/${enc}/meta/series/kissbae:squid-game-93405.json`,
+      );
+      expect(meta.status).toBe(200);
+      expect(meta.body.meta.name).toBe("Squid Game");
+      expect(meta.body.meta.videos).toHaveLength(2);
+
+      const stream = await stremioJson(
+        `/${enc}/stream/series/kissbae:squid-game-93405:1:1.json`,
+      );
+      expect(stream.status).toBe(200);
+      expect(stream.body.streams).toHaveLength(1);
+      expect(stream.body.streams[0].url).toBe(
+        "https://proxy.vidbolt.xyz/m/mock-stream.m3u8",
+      );
+
+      const subs = await stremioJson(
+        `/${enc}/subtitles/series/kissbae:squid-game-93405:1:1.json`,
+      );
+      expect(subs.status).toBe(200);
+      expect(subs.body.subtitles).toHaveLength(1);
+      expect(subs.body.subtitles[0].url).toBe(
+        "https://api.thesubtitledb.org/get/777?format=vtt",
+      );
+    });
+  });
+
+  describe("Provider: iDrama", () => {
+    it("runs catalog, search, meta (blogger feed), and stream", async () => {
+      const enc = makeEncodedConfig({
+        catalog: [Provider.IDRAMA],
+        stream: [Provider.IDRAMA],
+        meta: true,
+        info: false,
+      });
+
+      const cat = await stremioJson(
+        `/${enc}/catalog/series/idrama.series.iDrama.json`,
+      );
+      expect(cat.status).toBe(200);
+      expect(cat.body.metas).toHaveLength(1);
+      expect(cat.body.metas[0].id).toBe("idrama:4857576768249632109");
+
+      const search = await stremioJson(
+        `/${enc}/catalog/series/idrama.series.Search/search=Khmer.json`,
+      );
+      expect(search.status).toBe(200);
+      expect(search.body.metas).toHaveLength(1);
+
+      const meta = await stremioJson(
+        `/${enc}/meta/series/idrama:4857576768249632109.json`,
+      );
+      expect(meta.status).toBe(200);
+      expect(meta.body.meta.name).toBe("Khmer Drama");
+      expect(meta.body.meta.videos).toHaveLength(2);
+
+      const stream = await stremioJson(
+        `/${enc}/stream/series/idrama:4857576768249632109:1:1.json`,
+      );
+      expect(stream.status).toBe(200);
+      expect(stream.body.streams).toHaveLength(1);
+      expect(stream.body.streams[0].url).toBe(
+        "https://cdn.idrama.example/2026/0110/ep1.mp4",
+      );
+    });
+  });
+
+  describe("Provider: KKPhim", () => {
+    it("resolves IMDb -> TMDB -> KKPhim streams (Phụ đề & Thuyết Minh)", async () => {
+      const enc = makeEncodedConfig({
+        catalog: [],
+        stream: [Provider.KKPHIM],
+        info: false,
+      });
+
+      const stream = await stremioJson(
+        `/${enc}/stream/series/tt10919420:1:1.json`,
+      );
+      expect(stream.status).toBe(200);
+      expect(stream.body.streams).toHaveLength(2);
+      expect(stream.body.streams[0].url).toBe(
+        "https://cdn.kkphim.example/sub/ep1.m3u8",
+      );
+      expect(stream.body.streams[1].url).toBe(
+        "https://cdn.kkphim.example/dub/ep1.m3u8",
+      );
+    });
+  });
+
+  describe("Provider: MKVDrama", () => {
+    it("runs catalog, search, meta, and queued stream status", async () => {
+      const enc = makeEncodedConfig({
+        catalog: [Provider.MKVDRAMA],
+        catalogs: ["mkvdrama.series.Korean", "mkvdrama.series.Search"],
+        stream: [Provider.MKVDRAMA],
+        meta: true,
+        info: false,
+      });
+
+      const cat = await stremioJson(
+        `/${enc}/catalog/series/mkvdrama.series.Korean.json`,
+      );
+      expect(cat.status).toBe(200);
+      expect(cat.body.metas).toHaveLength(1);
+      expect(cat.body.metas[0].id).toBe("mkvdrama:781538-perfect-crown");
+
+      const search = await stremioJson(
+        `/${enc}/catalog/series/mkvdrama.series.Search/search=Perfect.json`,
+      );
+      expect(search.status).toBe(200);
+      expect(search.body.metas).toHaveLength(1);
+
+      const meta = await stremioJson(
+        `/${enc}/meta/series/mkvdrama:781538-perfect-crown.json`,
+      );
+      expect(meta.status).toBe(200);
+      expect(meta.body.meta.name).toBe("Perfect Crown");
+      expect(meta.body.meta.videos).toHaveLength(2);
+
+      const stream = await stremioJson(
+        `/${enc}/stream/series/mkvdrama:781538-perfect-crown:1:1.json`,
+      );
+      expect(stream.status).toBe(200);
+      expect(stream.body.streams).toHaveLength(1);
+      expect(stream.body.streams[0].name).toContain("mkvdrama");
+    });
+  });
+
+  describe("Cross-Provider Resolution & Isolation", () => {
+    it("fans out IMDb requests across all enabled stream providers in parallel", async () => {
+      const enc = makeEncodedConfig({
+        catalog: [],
+        stream: [
+          Provider.KISSKH,
+          Provider.ONETOUCHTV,
+          Provider.ASIANTV,
+          Provider.KISSBAE,
+          Provider.KKPHIM,
+        ],
+        info: false,
+      });
+
+      const stream = await stremioJson(
+        `/${enc}/stream/series/tt10919420:1:1.json`,
+      );
+      expect(stream.status).toBe(200);
+      const urls = stream.body.streams.map((s: { url?: string }) => s.url);
+      expect(urls).toContain("https://cdn.kisskh.example/squid-ep1.m3u8");
+      expect(urls).toContain("https://cdn.onetouchtv.example/ep1/master.mpd");
+      expect(urls).toContain("https://cdn.asiantv.example/squid-ep1.m3u8");
+      expect(urls).toContain("https://proxy.vidbolt.xyz/m/mock-stream.m3u8");
+      expect(urls).toContain("https://cdn.kkphim.example/sub/ep1.m3u8");
+    });
+
+    it("resolves tmdb: and tvdb: prefixed requests", async () => {
+      const enc = makeEncodedConfig({
+        catalog: [],
+        stream: [Provider.ASIANTV],
+        info: false,
+      });
+
+      const fromTmdb = await stremioJson(
+        `/${enc}/stream/series/tmdb:93405:1:1.json`,
+      );
+      expect(fromTmdb.status).toBe(200);
+      expect(fromTmdb.body.streams[0].url).toBe(
+        "https://cdn.asiantv.example/squid-ep1.m3u8",
+      );
+
+      const fromTvdb = await stremioJson(
+        `/${enc}/stream/series/tvdb:383275:1:1.json`,
+      );
+      expect(fromTvdb.status).toBe(200);
+      expect(fromTvdb.body.streams[0].url).toBe(
+        "https://cdn.asiantv.example/squid-ep1.m3u8",
+      );
+    });
+
+    it("only returns results from configured providers", async () => {
+      const enc = makeEncodedConfig({
+        catalog: [Provider.ASIANTV],
+        stream: [Provider.ASIANTV],
+        info: false,
+      });
+
+      // KissKH catalog is not in config.catalog -> 404 or empty metas
+      const res = await stremio.request(
+        `/${enc}/catalog/series/kisskh.series.Korean.json`,
+        { headers: { "x-forwarded-for": "10.99.8.1" } },
+      );
+      if (res.status === 200) {
+        const body = await res.json();
+        expect(body.metas).toEqual([]);
+      } else {
+        expect(res.status).toBe(404);
+      }
+    });
+  });
+});

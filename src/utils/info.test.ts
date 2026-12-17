@@ -6,9 +6,7 @@ vi.mock("./error.js", () => ({
   ProbeInfoError: class ProbeInfoError extends Error {},
 }));
 
-const { getFfprobeArgs, getProbeInfo, sanitizeRequestHeaders } = await import(
-  "./info.js"
-);
+const { getFfprobeArgs, sanitizeRequestHeaders } = await import("./info.js");
 
 describe("sanitizeRequestHeaders", () => {
   it("strips hop-by-hop headers, canonicalizes names, and removes CR/LF", () => {
@@ -39,14 +37,11 @@ describe("sanitizeRequestHeaders", () => {
 });
 
 describe("getFfprobeArgs", () => {
-  it("keeps a URL with shell metacharacters as one opaque argument", async () => {
+  it("keeps a URL with shell metacharacters as one opaque argument", () => {
     const url =
-      "https://hls08.cdnvideo11.shop/hls08/13610/Ep1.v434_index.m3u8";
+      "https://hls08.cdnvideo11.shop/hls08/13610/Ep1.v434_index.m3u8?a=1&b=$(whoami)";
 
     const args = getFfprobeArgs(url);
-    console.log(args);
-    const info = await getProbeInfo(url);
-    console.log(JSON.stringify(info));
 
     expect(args.at(-1)).toBe(url);
     expect(args.filter((arg) => arg === url)).toHaveLength(1);

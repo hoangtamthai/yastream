@@ -1,16 +1,11 @@
+import * as dotenv from "dotenv";
 import { defineConfig } from "vitest/config";
 
-import * as dotenv from "dotenv";
-dotenv.config();
+dotenv.config({ quiet: true });
+
 export default defineConfig({
   test: {
     projects: [
-      {
-        test: {
-          name: "hoster",
-          include: ["./src/source/hoster/*.test.ts"],
-        },
-      },
       {
         test: {
           name: "util",
@@ -19,8 +14,14 @@ export default defineConfig({
       },
       {
         test: {
-          name: "browser",
-          include: ["./src/utils/browser/**/*.test.ts"],
+          name: "db",
+          include: ["./src/db/**/*.test.ts"],
+        },
+      },
+      {
+        test: {
+          name: "service",
+          include: ["./src/service/**/*.test.ts"],
         },
       },
       {
@@ -31,8 +32,8 @@ export default defineConfig({
       },
       {
         test: {
-          name: "service",
-          include: ["./src/service/**/*.test.ts"],
+          name: "hoster",
+          include: ["./src/source/hoster/*.test.ts"],
         },
       },
       {
@@ -47,9 +48,20 @@ export default defineConfig({
           include: ["./src/source/debrid/**/*.test.ts"],
         },
       },
+      {
+        test: {
+          name: "browser",
+          include: ["./src/utils/browser/**/*.test.ts"],
+        },
+      },
+      {
+        test: {
+          name: "e2e",
+          include: ["./tests/*.e2e.test.ts"],
+        },
+      },
     ],
     environment: "node",
-    // include: ["src/**/*.test.ts"],
     globals: true,
     env: process.env,
   },
