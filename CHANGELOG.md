@@ -3,6 +3,7 @@
 - Add: asiantv source for catalog and stream
 - Add: kissbae source for catalog, stream, and subtitles
 - Add: yastream meta toggle (default to use yastream meta)
+- Remove: ophim source
 - Refactor: improve general quality of the source, remove unused files, improve logging
 
 # v0.11.5 2026-10-21
