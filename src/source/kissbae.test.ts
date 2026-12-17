@@ -53,6 +53,44 @@ describe("Kissbae helpers", () => {
     ]);
   });
 
+  it("parses browse catalog cards with kb-card-link markup", () => {
+    const html = `
+      <div class="cards-grid-wrapper">
+        <div class="sw-item">
+          <div class="v-thumbnail">
+            <div><img alt="To the Moon" loading="lazy" src="/images/posters/2026/11/to-the-moon-275177.webp"/></div>
+          </div>
+          <div class="info">
+            <h4 class="item-title lim-1">
+              <a class="kb-card-link" title="To the Moon" href="/movie/to-the-moon-275177">To the Moon</a>
+            </h4>
+          </div>
+        </div>
+        <div class="sw-item">
+          <div class="v-thumbnail">
+            <div><img alt="Ms. Incognito" src="/images/posters/2026/11/ms-incognito-275593.webp"/></div>
+          </div>
+          <div class="info">
+            <h4 class="item-title lim-1">
+              <a class="kb-card-link" title="Ms. Incognito" href="/movie/ms-incognito-275593">Ms. Incognito</a>
+            </h4>
+          </div>
+        </div>
+      </div>`;
+    expect(parseBrowseItems(html)).toEqual([
+      {
+        slug: "to-the-moon-275177",
+        title: "To the Moon",
+        poster: "/images/posters/2026/11/to-the-moon-275177.webp",
+      },
+      {
+        slug: "ms-incognito-275593",
+        title: "Ms. Incognito",
+        poster: "/images/posters/2026/11/ms-incognito-275593.webp",
+      },
+    ]);
+  });
+
   it("parses watch page episodes ascending and deduped", () => {
     const html = `
       <a href="/watch/bloody-smart-300259?ep=10" class="item"><div class="ep-name">Episode 10</div></a>

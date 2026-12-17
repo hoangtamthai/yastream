@@ -8,6 +8,7 @@ import {
   Subtitle,
 } from "@stremio-addon/sdk";
 import axios from "axios";
+import * as cheerio from "cheerio";
 import https from "https";
 import { Prefix, UserConfig } from "../lib/manifest.js";
 import ProviderService from "../service/provider/provider-service.js";
@@ -29,18 +30,27 @@ export function slugTmdbId(slug: string): string | null {
 export function parseBrowseItems(html: string): KissbaeItem[] {
   const items: KissbaeItem[] = [];
   const seen = new Set<string>();
-  const cardRegex =
-    /<a class="v-thumbnail" href="\/movie\/([^"]+)">\s*<div>\s*<img alt="([^"]*)"[^>]*src="([^"]+)"/g;
-  for (const match of html.matchAll(cardRegex)) {
-    const slug = match[1];
-    if (!slug || seen.has(slug)) continue;
+  const $ = cheerio.load(html);
+
+  $(".sw-item").each((_, el) => {
+    const $item = $(el);
+    const link = $item.find('a[href^="/movie/"]').first();
+    const href = link.attr("href") ?? "";
+    const slug = href.replace(/^\/movie\//, "").replace(/\/+$/, "");
+    if (!slug || seen.has(slug)) return;
+
+    const img = $item.find("img").first();
+    const title =
+      img.attr("alt")?.trim() ||
+      link.attr("title")?.trim() ||
+      link.text().trim() ||
+      slug;
+    const poster = img.attr("src") ?? img.attr("data-src") ?? "";
+
     seen.add(slug);
-    items.push({
-      slug,
-      title: match[2] || slug,
-      poster: match[3] ?? "",
-    });
-  }
+    items.push({ slug, title, poster });
+  });
+
   return items;
 }
 
