@@ -15,7 +15,6 @@ export enum Provider {
   KISSKH = "kisskh",
   IDRAMA = "idrama",
   KKPHIM = "kkphim",
-  OPHIM = "ophim",
   ONETOUCHTV = "onetouchtv",
   ASIANTV = "asiantv",
   KISSBAE = "kissbae",

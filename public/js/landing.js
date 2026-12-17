@@ -263,8 +263,6 @@ document.addEventListener("DOMContentLoaded", () => {
             const input = document.getElementById(inputId);
             if (input) {
               input.checked = true;
-            } else {
-              input.checked = false;
             }
           });
           break;

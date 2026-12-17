@@ -26,7 +26,6 @@ import { KkphimScraper } from "../source/kkphim.js";
 import { ContentDetail, ContentId } from "../source/meta.js";
 import { MkvdramaScraper } from "../source/mkvdrama.js";
 import { OnetouchtvScrapper } from "../source/onetouchtv.js";
-import { OphimScraper } from "../source/ophim.js";
 import { BaseProvider, Provider } from "../source/provider.js";
 import { tmdb } from "../source/tmdb.js";
 import { tvdb } from "../source/tvdb.js";
@@ -40,7 +39,6 @@ import { defaultConfig, Prefix, UserConfig } from "./manifest.js";
 const kisskh = new KissKHScraperr(Provider.KISSKH);
 const idrama = new IDramaScraper(Provider.IDRAMA);
 const kkphim = new KkphimScraper(Provider.KKPHIM);
-const ophim = new OphimScraper(Provider.OPHIM);
 const onetouchtv = new OnetouchtvScrapper(Provider.ONETOUCHTV);
 const asiantv = new AsiantvScraper(Provider.ASIANTV);
 const kissbae = new KissbaeScraper(Provider.KISSBAE);
@@ -55,7 +53,6 @@ const providers: BaseProvider[] = [
   kissbae,
   idrama,
   kkphim,
-  ophim,
   mkvdrama,
 ];
 const providersMap = new Map<Provider, BaseProvider>(

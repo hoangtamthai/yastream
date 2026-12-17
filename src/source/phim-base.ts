@@ -36,7 +36,7 @@ interface PhimSearchResponse {
 }
 
 /**
- * Shared base class for Vietnamese PhimAPI-compatible stream-only providers (KKPhim, OPhim).
+ * Shared base class for Vietnamese PhimAPI-compatible stream-only providers (KKPhim).
  */
 export abstract class PhimBaseProvider extends BaseProvider {
   readonly supportedPrefix: Prefix[] = [
