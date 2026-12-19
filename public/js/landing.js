@@ -11,6 +11,7 @@ function setInstallUrl(url) {
 }
 
 // Copy URL function
+// oxlint-disable-next-line no-unused-vars
 function copyUrl() {
   const manifestUrl = document.getElementById("manifestUrl").textContent;
   navigator.clipboard
@@ -23,7 +24,7 @@ function copyUrl() {
         btn.textContent = originalText;
       }, 2000);
     })
-    .catch((err) => {
+    .catch(() => {
       // Fallback for older browsers
       const textArea = document.createElement("textarea");
       textArea.value = manifestUrl;
