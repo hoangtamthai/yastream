@@ -88,3 +88,67 @@ jobs:
           labels: ${{ steps.meta-dev.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Trigger Komodo deploy (main)
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.DEPLOY_WEBHOOK_SECRET }}
+          GIT_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: main
+        run: |
+          set -euo pipefail
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "DEPLOY_WEBHOOK_URL is not set; skipping Komodo deploy trigger."
+            exit 0
+          fi
+          PAYLOAD=$(jq -nc --arg ref "$GIT_REF" --arg def "$DEFAULT_BRANCH" '{ref:$ref,repository:{default_branch:$def}}')
+          AUTH_HEADERS=()
+          if [[ "$WEBHOOK_URL" == */listener/gitlab/* ]]; then
+            if [ -n "$WEBHOOK_SECRET" ]; then
+              AUTH_HEADERS+=(-H "X-Gitlab-Token: $WEBHOOK_SECRET")
+            fi
+          else
+            AUTH_HEADERS+=(-H "X-GitHub-Event: push")
+            if [ -n "$WEBHOOK_SECRET" ]; then
+              SIG=$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | awk '{print $NF}')
+              AUTH_HEADERS+=(-H "X-Hub-Signature-256: sha256=$SIG")
+            fi
+          fi
+          curl -fsS --max-time 30 --retry 3 --retry-delay 5 -X POST "$WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            "${AUTH_HEADERS[@]}" \
+            --data "$PAYLOAD"
+
+      - name: Trigger Komodo deploy (dev)
+        if: github.ref == 'refs/heads/dev'
+        shell: bash
+        env:
+          WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_DEV_URL }}
+          WEBHOOK_SECRET: ${{ secrets.DEPLOY_WEBHOOK_DEV_SECRET || secrets.DEPLOY_WEBHOOK_SECRET }}
+          GIT_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: dev
+        run: |
+          set -euo pipefail
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "DEPLOY_WEBHOOK_DEV_URL is not set; skipping Komodo deploy trigger."
+            exit 0
+          fi
+          PAYLOAD=$(jq -nc --arg ref "$GIT_REF" --arg def "$DEFAULT_BRANCH" '{ref:$ref,repository:{default_branch:$def}}')
+          AUTH_HEADERS=()
+          if [[ "$WEBHOOK_URL" == */listener/gitlab/* ]]; then
+            if [ -n "$WEBHOOK_SECRET" ]; then
+              AUTH_HEADERS+=(-H "X-Gitlab-Token: $WEBHOOK_SECRET")
+            fi
+          else
+            AUTH_HEADERS+=(-H "X-GitHub-Event: push")
+            if [ -n "$WEBHOOK_SECRET" ]; then
+              SIG=$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | awk '{print $NF}')
+              AUTH_HEADERS+=(-H "X-Hub-Signature-256: sha256=$SIG")
+            fi
+          fi
+          curl -fsS --max-time 30 --retry 3 --retry-delay 5 -X POST "$WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            "${AUTH_HEADERS[@]}" \
+            --data "$PAYLOAD"
