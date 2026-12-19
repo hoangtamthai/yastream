@@ -1,8 +1,10 @@
 import { Subtitle } from "@stremio-addon/sdk";
+import { primaryDb } from "../../db/drizzle.js";
 import {
-  deleteSubtitle,
+  deleteSubtitles,
   getCountSubtitles,
   getSubtitle,
+  getSubtitlesForSync,
   getSubtitlesJoinProvider,
   upsertSubtitles,
 } from "../../db/queries.js";
@@ -16,12 +18,14 @@ class SubtitleService {
   static async getSubtitle(id: string) {
     const cacheKey = `subtitle:service:${id}`;
     const cached = cache.get(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      return cached as NonNullable<Awaited<ReturnType<typeof getSubtitle>>>;
+    }
 
-    const subtitle = await getSubtitle(id);
-    if (!subtitle) return undefined;
-    cache.set(cacheKey, subtitle, TTL_MS.stream);
-    return subtitle;
+    const row = await getSubtitle(id);
+    if (!row) return undefined;
+    cache.set(cacheKey, row, TTL_MS.stream);
+    return row;
   }
 
   /**
@@ -43,11 +47,12 @@ class SubtitleService {
     const now = Date.now();
     const subtitles: Subtitle[] = [];
     for (const row of rows) {
-      const ttl = row.subtitle.ttl ?? 0;
-      const isExpired = row.subtitle.updatedAt.getTime() + ttl < now;
+      const ttl = row.subtitle.ttl;
+      const isExpired =
+        ttl !== null && row.subtitle.updatedAt.getTime() + ttl < now;
       if (checkTTL && isExpired) continue;
 
-      const url = row.subtitle.subtitle
+      const url = row.hasSubtitle
         ? SubtitleService.getSubtitleUrl(row.subtitle.id)
         : row.subtitle.url;
       subtitles.push({
@@ -75,38 +80,47 @@ class SubtitleService {
     episode?: number,
     season: number = 1,
   ) {
-    if (newSubtitles.length === 0) return;
+    if (newSubtitles.length === 0 || !primaryDb) return;
 
-    const savedRows = await getSubtitlesJoinProvider(
+    const savedRows = await getSubtitlesForSync(
       `${name}:${id}`,
       season,
       episode ?? 1,
     );
-    const savedByLang = new Map(
-      savedRows.map((row) => [row.subtitle.lang, row.subtitle]),
-    );
+    const savedByLang = new Map(savedRows.map((row) => [row.lang, row]));
 
-    const staleIds: string[] = [];
+    const staleIds = new Set<string>();
+    const invalidatedIds = new Set<string>();
     const processedRows = newSubtitles.map((row) => {
       const existing = savedByLang.get(row.lang);
       if (!existing) {
         return row;
       }
       if (existing.url === row.url) {
+        invalidatedIds.add(existing.id);
         return {
           ...row,
           id: existing.id,
+          subtitle: row.subtitle ?? existing.subtitle,
           ttl: TTL_MS.stream * 2,
         };
       }
-      staleIds.push(existing.id);
+      staleIds.add(existing.id);
+      invalidatedIds.add(existing.id);
       return row;
     });
 
-    if (staleIds.length > 0) {
-      await Promise.all(staleIds.map((staleId) => deleteSubtitle(staleId)));
+    const staleList = Array.from(staleIds);
+    await primaryDb.transaction(async (tx) => {
+      if (staleList.length > 0) {
+        await deleteSubtitles(staleList, tx);
+      }
+      await upsertSubtitles(processedRows, tx);
+    });
+
+    for (const invalidatedId of invalidatedIds) {
+      cache.delete(`subtitle:service:${invalidatedId}`);
     }
-    await upsertSubtitles(processedRows);
   }
 }
 

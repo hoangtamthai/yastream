@@ -1,21 +1,24 @@
 import { ContentType, MetaDetail } from "@stremio-addon/sdk";
-import { uuidv7 } from "uuidv7";
 import {
-  getContentByTmdb,
   getContentJoinProviderById,
   getCountProviderContent,
   getProviderContentsById,
-  upsertContent,
+  upsertContentByTmdb,
   upsertProviderContent,
 } from "../../db/queries.js";
 import { extractCount } from "../../db/query/helpers.js";
 import { getMetaId, Prefix, UserConfig } from "../../lib/manifest.js";
 import { ContentDetail, ContentId } from "../../source/meta.js";
-import { getPosterUrl, PosterParam } from "../../source/poster/poster.js";
+import { getPosterUrl } from "../../source/poster/poster.js";
 import { Provider } from "../../source/provider.js";
 import { tmdb } from "../../source/tmdb.js";
 import { TTL_MS } from "../../utils/cache.js";
-import { extractTitle } from "../../utils/format.js";
+import { ENV } from "../../utils/env.js";
+import { handleError } from "../../utils/error.js";
+import { extractTitle, safeParseYear } from "../../utils/format.js";
+import { Logger } from "../../utils/logger.js";
+
+const logger = new Logger("PROVIDER");
 
 export interface CatalogPreviewInput {
   provider: Provider;
@@ -63,7 +66,9 @@ const PROVIDER_TO_KEY = new Map<Provider, ProviderIdKey>(
 function hasProviderContents<T extends { providerContent?: unknown[] }>(
   record: T | null | undefined,
 ): record is T & { providerContent: NonNullable<T["providerContent"]> } {
-  return Boolean(record && record.providerContent && record.providerContent.length > 0);
+  return Boolean(
+    record && record.providerContent && record.providerContent.length > 0,
+  );
 }
 
 class ProviderService {
@@ -72,8 +77,13 @@ class ProviderService {
   }
 
   static async getSameProviderContent(id: string) {
-    const record = await getProviderContentsById(id);
+    const pc = await getProviderContentsById(id);
+    const record = pc?.content;
     return hasProviderContents(record) ? record : null;
+  }
+
+  static async getProviderContentWithParent(id: string) {
+    return await getProviderContentsById(id);
   }
 
   static async getContentAndProvider(type: ContentType, contentId: ContentId) {
@@ -100,11 +110,23 @@ class ProviderService {
     return null;
   }
 
-  static async getDbContent(
+  static buildContentDetailFromRecord(
+    dbContentAndProvider: {
+      title: string;
+      year: number;
+      imdbId: string | null;
+      tmdbId: string | null;
+      tvdbId: string | null;
+      providerContent: Array<{
+        provider: string;
+        externalId: string;
+        title: string;
+      }>;
+    },
     type: ContentType,
     contentId: ContentId,
     season: number,
-  ): Promise<ContentDetail | null> {
+  ): ContentDetail | null {
     const { imdbId, tmdbId, tvdbId } = contentId;
     const id =
       imdbId ??
@@ -112,12 +134,6 @@ class ProviderService {
       tvdbId?.toString() ??
       PROVIDER_ID_MAPPINGS.map(({ key }) => contentId[key]).find(Boolean);
     if (!id) return null;
-
-    const dbContentAndProvider = await ProviderService.getContentAndProvider(
-      type,
-      contentId,
-    );
-    if (!dbContentAndProvider) return null;
 
     const dbProviderContent = dbContentAndProvider.providerContent;
     const dbContent: ContentDetail = {
@@ -143,7 +159,6 @@ class ProviderService {
       dbContent.tvdbId = resolvedTvdbId;
     }
 
-    // Preserve explicit caller season unless a matched provider title specifies an explicit season
     let targetSeason = season;
     for (const { provider, key } of PROVIDER_ID_MAPPINGS) {
       const externalId = contentId[key];
@@ -172,25 +187,37 @@ class ProviderService {
     return dbContent;
   }
 
-  /**
-   * Look up existing content by TMDB ID or insert a new content row and return its content ID.
-   */
-  static async saveContentByTmdb(
-    detail: ContentDetail,
+  static async getDbContent(
     type: ContentType,
-  ): Promise<string | null> {
-    const tmdbId = detail.tmdbId?.toString() || detail.id;
-    if (!tmdbId) return null;
-    const existing = await getContentByTmdb(tmdbId, type);
-    if (existing) return existing.id;
-    const contentId = uuidv7();
-    await upsertContent(contentId, detail, TTL_MS.content);
-    return contentId;
+    contentId: ContentId,
+    season: number,
+  ): Promise<ContentDetail | null> {
+    const dbContentAndProvider = await ProviderService.getContentAndProvider(
+      type,
+      contentId,
+    );
+    if (!dbContentAndProvider) return null;
+    return ProviderService.buildContentDetailFromRecord(
+      dbContentAndProvider,
+      type,
+      contentId,
+      season,
+    );
   }
 
   /**
-   * Shared catalog item enrichment: resolves poster via TMDB/RPDB/ERDB/XRDB,
-   * optionally persists content + provider_content to DB, applies NSFW mask,
+   * Atomically upsert content by (tmdbId, type) and return its authoritative DB content ID.
+   */
+  static async saveContentByTmdb(
+    detail: ContentDetail,
+    _type: ContentType,
+  ): Promise<string | null> {
+    return await upsertContentByTmdb(detail, TTL_MS.content);
+  }
+
+  /**
+   * Shared catalog item enrichment: resolves poster via TMDB/RPDB/ERDB/XRDB/custom,
+   * optionally persists content + provider_content to DB in parallel, applies NSFW mask,
    * and builds a Stremio MetaDetail preview.
    */
   static async buildCatalogPreview(
@@ -215,58 +242,74 @@ class ProviderService {
 
     const providerContentId = `${prefix}:${externalId}`;
     let id = providerContentId;
-    let poster = sitePoster;
-    let contentId: string | null = null;
+    const useNsfwMask = !config.nsfw && isNsfw && Boolean(nsfwThumbnail);
 
-    if (tmdbDetail) {
-      const resolvedTmdbId =
-        tmdbIdOverride ?? tmdbDetail.tmdbId?.toString() ?? tmdbDetail.id;
-      const metaId = tmdbDetail.imdbId ?? resolvedTmdbId;
-      if (metaId) {
-        const posterParam: PosterParam = {
-          prefix: tmdbDetail.imdbId ? Prefix.IMDB : Prefix.TMDB,
-          id: metaId,
-          imdbId: tmdbDetail.imdbId,
-          tmdbId: resolvedTmdbId,
-          type,
-          fallbackUrl: tmdbDetail.thumbnail || sitePoster,
-        };
-        poster = await getPosterUrl(posterParam, config);
-        if (tmdbDetail.imdbId) {
-          id = getMetaId(config, providerContentId, tmdbDetail.imdbId);
+    const resolvedTmdbId = tmdbDetail
+      ? (tmdbIdOverride ?? tmdbDetail.tmdbId?.toString() ?? tmdbDetail.id)
+      : tmdbIdOverride;
+    const metaId = tmdbDetail?.imdbId ?? resolvedTmdbId;
+
+    if (tmdbDetail?.imdbId) {
+      id = getMetaId(config, providerContentId, tmdbDetail.imdbId);
+    }
+
+    const posterPromise: Promise<string> = useNsfwMask
+      ? Promise.resolve(nsfwThumbnail!)
+      : tmdbDetail && metaId
+        ? getPosterUrl(
+            {
+              prefix: tmdbDetail.imdbId ? Prefix.IMDB : Prefix.TMDB,
+              id: metaId,
+              imdbId: tmdbDetail.imdbId,
+              tmdbId: resolvedTmdbId,
+              type,
+              fallbackUrl: tmdbDetail.thumbnail || sitePoster,
+            },
+            config,
+          )
+        : Promise.resolve(sitePoster);
+
+    const dbPromise = (async () => {
+      if (!saveToDb || !ENV.DATABASE_ENABLED) return;
+      try {
+        let contentId: string | null = null;
+        if (tmdbDetail) {
+          const overrideNum = tmdbIdOverride
+            ? Number(tmdbIdOverride)
+            : undefined;
+          const detailToSave = tmdbIdOverride
+            ? {
+                ...tmdbDetail,
+                id: tmdbIdOverride,
+                ...(overrideNum && Number.isFinite(overrideNum)
+                  ? { tmdbId: overrideNum }
+                  : {}),
+              }
+            : tmdbDetail;
+          contentId = await ProviderService.saveContentByTmdb(detailToSave, type);
         }
-      }
-      if (saveToDb) {
-        contentId = await ProviderService.saveContentByTmdb(
-          tmdbIdOverride ? { ...tmdbDetail, id: tmdbIdOverride } : tmdbDetail,
+        const resolvedYear = safeParseYear(year ?? tmdbDetail?.year);
+        await upsertProviderContent({
+          id: `${provider}:${externalId}`,
+          contentId,
+          title,
+          ttl: TTL_MS.provider,
+          provider,
+          externalId,
+          image: sitePoster || null,
+          year: resolvedYear,
           type,
+        });
+      } catch (error) {
+        handleError(
+          error,
+          logger,
+          `Failed catalog DB sync (${provider}:${externalId})`,
         );
       }
-    }
+    })();
 
-    if (saveToDb) {
-      const resolvedYear =
-        year && Number.isFinite(year)
-          ? year
-          : tmdbDetail?.year && Number.isFinite(tmdbDetail.year)
-            ? tmdbDetail.year
-            : new Date().getFullYear();
-      await upsertProviderContent({
-        id: `${provider}:${externalId}`,
-        contentId,
-        title,
-        ttl: TTL_MS.provider,
-        provider,
-        externalId,
-        image: sitePoster || null,
-        year: resolvedYear,
-        type,
-      });
-    }
-
-    if (!config.nsfw && isNsfw && nsfwThumbnail) {
-      poster = nsfwThumbnail;
-    }
+    const [poster] = await Promise.all([posterPromise, dbPromise]);
 
     const meta: MetaDetail = { id, type, name: title, poster };
     if (includeBackground) {
@@ -285,11 +328,11 @@ class ProviderService {
     id: string,
     provider: Provider,
   ) {
-    const tmdbDetail = await tmdb.searchDetail(
-      content.title,
-      content.type,
-      content.year,
-    );
+    if (!ENV.DATABASE_ENABLED) return;
+
+    const tmdbDetail = content.tmdbId
+      ? await tmdb.getDetailTmdb(content.tmdbId.toString(), content.type)
+      : await tmdb.searchDetail(content.title, content.type, content.year);
     if (!tmdbDetail) return;
 
     const contentId = await ProviderService.saveContentByTmdb(
@@ -307,7 +350,7 @@ class ProviderService {
       provider,
       externalId: id.toString(),
       image,
-      year: content.year,
+      year: safeParseYear(content.year ?? tmdbDetail.year),
       type: content.type,
     });
   }

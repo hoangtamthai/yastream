@@ -3,11 +3,22 @@ import { supporterDb } from "../../drizzle.js";
 import { supporter } from "../schema/supporter.js";
 
 export async function getSupporter(email: string) {
-  if (!supporterDb) return;
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!supporterDb || !normalizedEmail) return;
   const [row] = await supporterDb
-    .select()
+    .select({
+      email: supporter.email,
+      provider: supporter.provider,
+      tierName: supporter.tierName,
+      status: supporter.status,
+      currentPeriodStart: supporter.currentPeriodStart,
+      currentPeriodEnd: supporter.currentPeriodEnd,
+      cancelAtPeriodEnd: supporter.cancelAtPeriodEnd,
+      createdAt: supporter.createdAt,
+      updatedAt: supporter.updatedAt,
+    })
     .from(supporter)
-    .where(eq(supporter.email, email))
+    .where(eq(supporter.email, normalizedEmail))
     .limit(1);
   return row;
 }

@@ -9,11 +9,11 @@ import {
 import * as cheerio from "cheerio";
 import { Prefix, UserConfig } from "../lib/manifest.js";
 import { axiosGet } from "../utils/axios.js";
-import { cache } from "../utils/cache.js";
+import { cache, TTL_MS } from "../utils/cache.js";
+import { mapWithConcurrency } from "../utils/concurrency.js";
 import { IDRAMA_ORIGIN } from "../utils/constant.js";
-import { ENV } from "../utils/env.js";
 import { handleError } from "../utils/error.js";
-import { formatStreamTitle } from "../utils/format.js";
+import { formatStreamTitle, safeParseYear } from "../utils/format.js";
 import { probeStreamInfo } from "../utils/info.js";
 import { ContentDetail } from "./meta.js";
 import { BaseProvider } from "./provider.js";
@@ -40,6 +40,9 @@ interface IDramaBloggerResult {
     media$thumbnail?: { url: string };
   };
 }
+
+const PLAYER_POST_ID_RE =
+  /id=["']player["'][^>]*data-post-id=["']([^"']+)["']|data-post-id=["']([^"']+)["'][^>]*id=["']player["']/i;
 
 export class IDramaScraper extends BaseProvider {
   baseUrl = IDRAMA_ORIGIN;
@@ -71,7 +74,9 @@ export class IDramaScraper extends BaseProvider {
         name: item.title,
         poster: item.poster,
       }));
-      cache.set(searchKey, catalog);
+      if (catalog.length > 0) {
+        cache.set(searchKey, catalog);
+      }
       return catalog;
     } catch (error) {
       handleError(error, this.logger, `searchCatalog (${args.extra.search})`);
@@ -98,7 +103,9 @@ export class IDramaScraper extends BaseProvider {
         name: item.title,
         poster: item.poster,
       }));
-      cache.set(catalogKey, catalog, 4 * 60 * 60 * 1000);
+      if (catalog.length > 0) {
+        cache.set(catalogKey, catalog, 4 * 60 * 60 * 1000);
+      }
       return catalog;
     } catch (error) {
       handleError(error, this.logger, `getCatalog (${args.id})`);
@@ -107,6 +114,15 @@ export class IDramaScraper extends BaseProvider {
   }
 
   async _scrapeDetail(url: string) {
+    const cacheKey = `idrama:scrape:${url}`;
+    const cached = cache.get(cacheKey) as {
+      title: string;
+      description: string;
+      thumbnail: string;
+      postId: string;
+    } | null;
+    if (cached) return cached;
+
     this.logger.log(`GET scrape | ${url}`);
     const response = await axiosGet<string>(url);
     if (!response) return null;
@@ -117,7 +133,29 @@ export class IDramaScraper extends BaseProvider {
     const description = $("#player").next("p").text().trim();
     const thumbnail = $('meta[property="og:image"]').attr("content") || "";
     const postId = $("div#player").attr("data-post-id") || "";
-    return { title, description, thumbnail, postId };
+    const result = { title, description, thumbnail, postId };
+    cache.set(cacheKey, result, TTL_MS.content);
+    return result;
+  }
+
+  private async _scrapePostId(url: string): Promise<string> {
+    const cached = cache.get(`idrama:postid:${url}`) as string | null;
+    if (cached) return cached;
+
+    const html = await axiosGet<string>(url);
+    if (!html) return "";
+    const match = PLAYER_POST_ID_RE.exec(html);
+    const postId = match?.[1] || match?.[2] || "";
+    if (postId) {
+      cache.set(`idrama:postid:${url}`, postId, TTL_MS.content);
+      return postId;
+    }
+    const $ = cheerio.load(html);
+    const domPostId = $("div#player").attr("data-post-id") || "";
+    if (domPostId) {
+      cache.set(`idrama:postid:${url}`, domPostId, TTL_MS.content);
+    }
+    return domPostId;
   }
 
   async getMeta(
@@ -139,7 +177,9 @@ export class IDramaScraper extends BaseProvider {
         .trim()
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-|-$/g, "");
-      const detail = slug ? await this._scrapeDetail(`${this.baseUrl}/${slug}`) : null;
+      const detail = slug
+        ? await this._scrapeDetail(`${this.baseUrl}/${slug}`)
+        : null;
       const thumbnail = detail?.thumbnail || videos[0]?.thumbnail || "";
       videos.forEach((video) => {
         if (thumbnail) video.thumbnail = thumbnail;
@@ -187,7 +227,7 @@ export class IDramaScraper extends BaseProvider {
       const streams: Stream[] = [
         {
           url,
-          name: ENV.DISPLAY_NAME,
+          name: this.displayName,
           description: formatTitle,
           behaviorHints: {
             notWebReady: true,
@@ -196,7 +236,7 @@ export class IDramaScraper extends BaseProvider {
           },
         },
       ];
-      cache.set(streamKey, streams);
+      cache.set(streamKey, streams, TTL_MS.stream);
       return streams;
     } catch (error) {
       handleError(error, this.logger, `getStreams (${postId})`);
@@ -211,11 +251,16 @@ export class IDramaScraper extends BaseProvider {
       const { urls, title, thumbnail } = detail;
       return urls.map((url, index) => {
         const season = 1;
+        const rawDate = this._extractReleasedDate(url);
+        const parsed = new Date(rawDate);
+        const released = Number.isNaN(parsed.getTime())
+          ? new Date().toISOString()
+          : parsed.toISOString();
         return {
           id: `idrama:${postId}:${season}:${index + 1}`,
           title,
           overview: title,
-          released: new Date(this._extractReleasedDate(url)).toISOString(),
+          released,
           episode: index + 1,
           season,
           thumbnail,
@@ -238,7 +283,7 @@ export class IDramaScraper extends BaseProvider {
     const blogId = isOneLegend
       ? this.BLOG_IDS.ONELEGEND
       : this.BLOG_IDS.TVSABAY;
-    const feedUrl = `https://www.blogger.com/feeds/${blogId}/posts/default/${postId}?alt=json`;
+    const feedUrl = `https://www.blogger.com/feeds/${blogId}/posts/default/${encodeURIComponent(postId)}?alt=json`;
     this.logger.log(`GET blogger | ${feedUrl}`);
     const data = await axiosGet<IDramaBloggerResult>(feedUrl);
     const entry = data?.entry;
@@ -250,9 +295,7 @@ export class IDramaScraper extends BaseProvider {
       rawTitle.replace(/[^A-Za-z0-9 ]/g, "").trim();
     const urls = this._extractVideoLinks(entry.content?.$t || "");
     const thumbnail = entry.media$thumbnail?.url || "";
-    const year =
-      parseInt(entry.published?.$t?.slice(0, 4) || "", 10) ||
-      new Date().getFullYear();
+    const year = safeParseYear(entry.published?.$t);
     const detail: IDramaDetail = {
       urls,
       title,
@@ -287,9 +330,9 @@ export class IDramaScraper extends BaseProvider {
     if (!data) return [];
     const $ = cheerio.load(data);
 
-    const articles = $("article.hitmag-post").toArray();
-    const results = await Promise.all(
-      articles.map(async (el): Promise<IDramaItem | null> => {
+    const parsedItems = $("article.hitmag-post")
+      .toArray()
+      .map((el) => {
         const $el = $(el);
         const a = $el.find("h3.entry-title a");
         const img = $el.find(".archive-thumb img");
@@ -297,28 +340,37 @@ export class IDramaScraper extends BaseProvider {
         const rawTitle = a.text().trim();
         const title = rawTitle.replace(/-\[.*/g, "");
         const link = a.attr("href") || "";
-        if (!title || !link) return null;
-
         let poster = img.attr("data-src") || img.attr("src") || "";
         if (!poster && img.attr("srcset")) {
           poster = img.attr("srcset")!.split(",")[0]?.split(" ")[0] || "";
         }
+        return { title, link, poster };
+      })
+      .filter((item) => item.title && item.link);
 
+    const results = await mapWithConcurrency(
+      parsedItems,
+      5,
+      async (item): Promise<IDramaItem | null> => {
         try {
-          const scraped = await this._scrapeDetail(link);
-          if (!scraped?.postId) return null;
+          const postId = await this._scrapePostId(item.link);
+          if (!postId) return null;
           return {
-            id: `idrama:${scraped.postId}`,
-            title,
-            url: link,
-            poster,
-            type: link.includes("/tvshows/") ? "series" : "movie",
+            id: `idrama:${postId}`,
+            title: item.title,
+            url: item.link,
+            poster: item.poster,
+            type: item.link.includes("/tvshows/") ? "series" : "movie",
           };
         } catch (err) {
-          handleError(err, this.logger, `Failed to get meta for ${title}`);
+          handleError(
+            err,
+            this.logger,
+            `Failed to get meta for ${item.title}`,
+          );
           return null;
         }
-      }),
+      },
     );
 
     return results.filter((item): item is IDramaItem => item !== null);

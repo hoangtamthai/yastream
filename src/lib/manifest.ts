@@ -6,10 +6,12 @@ import {
   ManifestCatalog,
   ManifestExtra,
 } from "@stremio-addon/sdk";
+import { z } from "zod";
 import pkg from "../../package.json" with { type: "json" };
 import { Provider } from "../source/provider.js";
 import { getOrigin } from "../utils/domain.js";
 import { formatError, Logger } from "../utils/logger.js";
+import { isSafePublicUrl } from "../utils/url-validation.js";
 
 const logger = new Logger("CONFIG");
 
@@ -102,27 +104,80 @@ export function cloneDefaultConfig(): UserConfig {
   };
 }
 
+const MAX_CONFIG_BASE64_LENGTH = 8192;
+const VALID_PROVIDERS = new Set<string>(Object.values(Provider));
+
+const rawConfigSchema = z.object({
+  catalog: z.unknown().optional(),
+  stream: z.unknown().optional(),
+  catalogs: z.array(z.string().max(128)).max(100).optional().catch(undefined),
+  nsfw: z.boolean().optional().catch(undefined),
+  info: z.boolean().optional().catch(undefined),
+  meta: z.boolean().optional().catch(undefined),
+  poster: z
+    .enum(["rpdb", "erdb", "xrdb", "custom"])
+    .optional()
+    .catch(undefined),
+  posterUrl: z.string().max(2048).optional().catch(undefined),
+  tbKey: z.string().max(512).optional().catch(undefined),
+  mfpUrl: z.string().max(2048).optional().catch(undefined),
+  mfpPass: z.string().max(512).optional().catch(undefined),
+  email: z.string().max(512).optional().catch(undefined),
+});
+
+function parseProviderList(input: unknown, fallback: Provider[]): Provider[] {
+  if (!Array.isArray(input)) return [...fallback];
+  const result: Provider[] = [];
+  for (const item of input) {
+    if (typeof item !== "string") continue;
+    const normalized = item.trim().toLowerCase();
+    if (
+      VALID_PROVIDERS.has(normalized) &&
+      !result.includes(normalized as Provider)
+    ) {
+      result.push(normalized as Provider);
+    }
+  }
+  return result;
+}
+
 export function encodeConfig(config: UserConfig): string {
   return Buffer.from(JSON.stringify(config), "utf-8").toString("base64url");
 }
 
 export function decodeConfig(configBase64: string): UserConfig {
   try {
+    if (!configBase64 || configBase64.length > MAX_CONFIG_BASE64_LENGTH) {
+      logger.warn("Config base64 missing or exceeds max length");
+      return cloneDefaultConfig();
+    }
+
     const normalized = configBase64.replace(/-/g, "+").replace(/_/g, "/");
-    const decoded = Buffer.from(normalized, "base64").toString("utf-8");
-    logger.debug(`Config | ${decoded}`);
-    const parsed = JSON.parse(decoded) as Partial<UserConfig>;
+    const padLength = (4 - (normalized.length % 4)) % 4;
+    const padded = normalized + "=".repeat(padLength);
+    const decoded = Buffer.from(padded, "base64").toString("utf-8");
+    const rawParsed: unknown = JSON.parse(decoded);
+    if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+      return cloneDefaultConfig();
+    }
+
+    const parsed = rawConfigSchema.parse(rawParsed);
     const base = cloneDefaultConfig();
+
+    let mfpUrl =
+      typeof parsed.mfpUrl === "string" ? parsed.mfpUrl.trim() : base.mfpUrl;
+    if (mfpUrl && !isSafePublicUrl(mfpUrl)) {
+      logger.warn("Ignoring unsafe mfpUrl in user config");
+      mfpUrl = "";
+    }
+
     const config: UserConfig = {
       ...base,
-      ...parsed,
-      catalog: Array.isArray(parsed.catalog)
-        ? parsed.catalog.map((id) => id.toLowerCase() as Provider)
-        : base.catalog,
-      stream: Array.isArray(parsed.stream)
-        ? parsed.stream.map((id) => id.toLowerCase() as Provider)
-        : base.stream,
-      catalogs: Array.isArray(parsed.catalogs) ? parsed.catalogs : base.catalogs,
+      catalog: parseProviderList(parsed.catalog, base.catalog),
+      stream: parseProviderList(parsed.stream, base.stream),
+      catalogs: parsed.catalogs ?? base.catalogs,
+      nsfw: parsed.nsfw ?? base.nsfw,
+      info: parsed.info ?? base.info,
       meta: parsed.meta ?? base.meta,
       poster:
         parsed.poster && VALID_POSTER_PROVIDERS.has(parsed.poster)
@@ -132,7 +187,23 @@ export function decodeConfig(configBase64: string): UserConfig {
         typeof parsed.posterUrl === "string"
           ? parsed.posterUrl.trim()
           : base.posterUrl,
+      tbKey:
+        typeof parsed.tbKey === "string" ? parsed.tbKey.trim() : base.tbKey,
+      mfpUrl,
+      mfpPass:
+        typeof parsed.mfpPass === "string"
+          ? parsed.mfpPass.trim()
+          : base.mfpPass,
+      email:
+        typeof parsed.email === "string" ? parsed.email.trim() : base.email,
+      ip: "",
     };
+
+    if (logger.isDebugEnabled()) {
+      logger.debug(
+        `Config | catalog=${config.catalog.join(",")} stream=${config.stream.join(",")} poster=${config.poster} meta=${config.meta}`,
+      );
+    }
     return config;
   } catch (error) {
     logger.warn(`Invalid config base64 | ${formatError(error)}`);
@@ -188,6 +259,7 @@ const baseManifest: Manifest = {
     Prefix.ONETOUCHTV,
     Prefix.ASIANTV,
     Prefix.KISSBAE,
+    Prefix.MKVDRAMA,
   ],
   types: ["movie", "series"],
   name: pkg.name,
@@ -222,6 +294,7 @@ export function buildManifest(config?: UserConfig) {
           Prefix.ONETOUCHTV,
           Prefix.ASIANTV,
           Prefix.KISSBAE,
+          Prefix.MKVDRAMA,
         ],
       };
       manifest.resources.push(metaResource);

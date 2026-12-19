@@ -10,9 +10,10 @@ import { Prefix, UserConfig } from "../lib/manifest.js";
 import ProviderService from "../service/provider/provider-service.js";
 import { axiosGet } from "../utils/axios.js";
 import { cache, TTL_MS } from "../utils/cache.js";
+import { mapWithConcurrency } from "../utils/concurrency.js";
 import { ASIANTV_ORIGIN } from "../utils/constant.js";
 import { handleError } from "../utils/error.js";
-import { formatStreamTitle } from "../utils/format.js";
+import { formatStreamTitle, safeParseYear } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
 import { probeStreamInfo } from "../utils/info.js";
 import { ContentDetail } from "./meta.js";
@@ -36,7 +37,10 @@ export function sortEpisodes(episodes: AsiantvEpisode[]): AsiantvEpisode[] {
 }
 
 export function isPlayableMirror(mirror: AsiantvMirror) {
-  return mirror.videotype === 2 || mirror.videourl.includes(".m3u8");
+  return Boolean(
+    mirror.videourl &&
+      (mirror.videotype === 2 || mirror.videourl.includes(".m3u8")),
+  );
 }
 
 function stripLanguageTag(title: string) {
@@ -52,8 +56,8 @@ function episodeReleased(name: string, year: number) {
     const parsed = new Date(name);
     if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
   }
-  const releaseYear = isValidYear(year) ? year : new Date().getFullYear();
-  return new Date(`${releaseYear}-01-01`).toISOString();
+  const releaseYear = safeParseYear(year);
+  return `${releaseYear}-01-01T00:00:00.000Z`;
 }
 
 export class AsiantvScraper extends BaseProvider {
@@ -81,8 +85,8 @@ export class AsiantvScraper extends BaseProvider {
       const movies = data.movies.filter((movie) =>
         this.matchesType(movie, type),
       );
-      return await Promise.all(
-        movies.map((movie) => this.toMetaPreview(movie, type, config)),
+      return await mapWithConcurrency(movies, 5, (movie) =>
+        this.toMetaPreview(movie, type, config, false),
       );
     } catch (error) {
       handleError(error, this.logger, `Failed to search ${args.extra.search}`);
@@ -108,8 +112,8 @@ export class AsiantvScraper extends BaseProvider {
       const movies = data.movies.filter((movie) =>
         this.matchesType(movie, type),
       );
-      return await Promise.all(
-        movies.map((movie) => this.toMetaPreview(movie, type, config)),
+      return await mapWithConcurrency(movies, 5, (movie) =>
+        this.toMetaPreview(movie, type, config, true),
       );
     } catch (error) {
       handleError(error, this.logger, `Failed to get catalog ${args.id}`);
@@ -131,9 +135,7 @@ export class AsiantvScraper extends BaseProvider {
       const background = content.background || this.imageUrl(detail.backdrop);
       const year = isValidYear(content.year)
         ? content.year
-        : isValidYear(detail.year)
-          ? detail.year
-          : new Date().getFullYear();
+        : safeParseYear(detail.year);
       const title = content.title || detail.title;
       const videos: MetaVideo[] = episodes.map((episode, index) => ({
         id: `${Prefix.ASIANTV}:${asiantvId}:1:${index + 1}`,
@@ -189,11 +191,14 @@ export class AsiantvScraper extends BaseProvider {
 
       const episodes = sortEpisodes(detail.episodes ?? []);
       const epNum = episode ?? 1;
+      const allNumeric = episodes.every((ep) => /^\d+(\.\d+)?$/.test(ep.name));
       const target =
         type === "movie"
           ? episodes[0]
-          : episodes.find((ep) => parseFloat(ep.name) === epNum) ??
-            episodes[epNum - 1];
+          : allNumeric
+            ? episodes.find((ep) => parseFloat(ep.name) === epNum)
+            : (episodes.find((ep) => parseFloat(ep.name) === epNum) ??
+              episodes[epNum - 1]);
       if (!target) return [];
 
       const episodeDetail = await this.getEpisode(target.id);
@@ -231,7 +236,7 @@ export class AsiantvScraper extends BaseProvider {
         });
       }
 
-      const streams = await Promise.all(
+      const settled = await Promise.allSettled(
         uniqueMirrors.map(async ({ server, mirror, index }) => {
           const info = config.info
             ? await probeStreamInfo(mirror.videourl)
@@ -256,6 +261,10 @@ export class AsiantvScraper extends BaseProvider {
           return stream;
         }),
       );
+      const streams = settled
+        .filter((r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled")
+        .map((r) => r.value);
+
       if (streams.length > 0) {
         cache.set(streamKey, streams, TTL_MS.stream);
       }
@@ -270,7 +279,7 @@ export class AsiantvScraper extends BaseProvider {
     const cacheKey = `asiantv:detail:${id}`;
     const cached: AsiantvMovie | null = cache.get(cacheKey);
     if (cached) return cached;
-    const url = `${this.baseUrl}/api/movies/${id}`;
+    const url = `${this.baseUrl}/api/movies/${encodeURIComponent(id)}`;
     this.logger.log(`GET detail | ${url}`);
     const data = await axiosGet<AsiantvDetail>(url);
     if (!data?.movie) return null;
@@ -311,6 +320,10 @@ export class AsiantvScraper extends BaseProvider {
     season?: number,
     altTitle?: string,
   ): Promise<AsiantvMovie | null> {
+    const cacheKey = `asiantv:search:${type}:${title}:${year ?? ""}:${season ?? ""}`;
+    const cached = cache.get(cacheKey) as AsiantvMovie | null;
+    if (cached) return cached;
+
     const siteType = type === "movie" ? 2 : 1;
     const url = `${this.baseUrl}/api/movies?search=${encodeURIComponent(title)}&type=${siteType}&limit=10`;
     const data = await axiosGet<AsiantvList>(url);
@@ -321,6 +334,9 @@ export class AsiantvScraper extends BaseProvider {
     if (candidates.length === 0) return null;
     try {
       const [match] = matchTitle(candidates, title, year, season ?? 1, altTitle);
+      if (match) {
+        cache.set(cacheKey, match, TTL_MS.provider);
+      }
       return match ?? null;
     } catch {
       return null;
@@ -331,6 +347,7 @@ export class AsiantvScraper extends BaseProvider {
     movie: AsiantvMovie,
     type: ContentType,
     config: UserConfig,
+    saveToDb = true,
   ): Promise<MetaPreview> {
     const displayTitle = movie.englishTitle || movie.title;
     const tmdbDetail = await tmdb.searchDetail(
@@ -348,6 +365,7 @@ export class AsiantvScraper extends BaseProvider {
         sitePoster: this.imageUrl(movie.poster),
         year: movie.year,
         tmdbDetail,
+        saveToDb,
       },
       config,
     );

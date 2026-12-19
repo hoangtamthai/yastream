@@ -1,7 +1,7 @@
 import { Stream } from "@stremio-addon/sdk";
 import { UserConfig } from "../lib/manifest.js";
 import { axiosGet } from "../utils/axios.js";
-import { cache } from "../utils/cache.js";
+import { cache, TTL_MS } from "../utils/cache.js";
 import { hashMD5 } from "../utils/crypto.js";
 import { handleError } from "../utils/error.js";
 import { formatStreamTitle } from "../utils/format.js";
@@ -18,8 +18,8 @@ import {
 
 interface KkphimShowResponse {
   status: boolean;
-  movie: PhimMovie;
-  episodes: PhimServer[];
+  movie?: PhimMovie;
+  episodes?: PhimServer[];
 }
 
 export class KkphimScraper extends PhimBaseProvider {
@@ -30,9 +30,9 @@ export class KkphimScraper extends PhimBaseProvider {
     config: UserConfig,
   ): Promise<Stream[]> {
     try {
-      const { title, type, year, season, episode, tmdbId } = content;
+      const { id, title, type, year, season, episode, tmdbId } = content;
       const proxyHash = hashMD5(`${config.mfpUrl}:${config.mfpPass}`);
-      const streamKey = `streams:${type}:${this.name}:${title}:${year}:${season}:${episode}:${config.info}:${proxyHash}`;
+      const streamKey = `streams:${type}:${this.name}:${id}:${year}:${season}:${episode}:${config.info}:${proxyHash}`;
       const cacheStreams = cache.get(streamKey);
       if (cacheStreams) return cacheStreams;
 
@@ -47,23 +47,34 @@ export class KkphimScraper extends PhimBaseProvider {
       }
       if (!data?.episodes?.length) return [];
 
-      const episodeEntries: Array<{ item: PhimEpisodeItem; index: number }> = [];
+      const episodeEntries: Array<{
+        item: PhimEpisodeItem;
+        index: number;
+        serverName?: string;
+      }> = [];
       for (let i = 0; i < Math.min(data.episodes.length, 2); i++) {
-        const matched = this.findEpisodeItem(data.episodes[i], type, episode);
+        const server = data.episodes[i];
+        const matched = this.findEpisodeItem(server, type, episode);
         if (matched?.link_m3u8) {
-          episodeEntries.push({ item: matched, index: i });
+          episodeEntries.push({
+            item: matched,
+            index: i,
+            ...(server?.server_name ? { serverName: server.server_name } : {}),
+          });
         }
       }
       if (episodeEntries.length === 0) return [];
 
-      const name = data.movie.name;
-      const streams = await Promise.all(
-        episodeEntries.map(async ({ item, index }) => {
+      const name = data.movie?.name || title;
+      const settled = await Promise.allSettled(
+        episodeEntries.map(async ({ item, index, serverName }) => {
           const link = item.link_m3u8;
           this.logger.log(`Stream Url | ${link}`);
+          // Probe original upstream URL instead of user-supplied MediaFlowProxy URL
+          const info = config.info ? await probeStreamInfo(link) : undefined;
           const proxyLink = getMediaflowproxyM3u8Url(link, config);
-          const info = config.info ? await probeStreamInfo(proxyLink) : undefined;
-          const label = index === 0 ? "Phụ đề" : "Thuyết Minh";
+          const label =
+            serverName || (index === 0 ? "Phụ đề" : "Thuyết Minh");
           const formatTitle = formatStreamTitle(
             `${name} | ${label}`,
             year,
@@ -85,8 +96,13 @@ export class KkphimScraper extends PhimBaseProvider {
           return stream;
         }),
       );
+
+      const streams = settled
+        .filter((r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled")
+        .map((r) => r.value);
+
       if (streams.length > 0) {
-        cache.set(streamKey, streams, 8 * 60 * 60 * 1000);
+        cache.set(streamKey, streams, TTL_MS.stream);
       }
       return streams;
     } catch (error) {
@@ -102,7 +118,7 @@ export class KkphimScraper extends PhimBaseProvider {
   ): Promise<KkphimShowResponse | null> {
     const slug = await this.searchMatchedSlug(title, year, season);
     if (!slug) return null;
-    const detailUrl = `${this.baseUrl}/phim/${slug}`;
+    const detailUrl = `${this.baseUrl}/phim/${encodeURIComponent(slug)}`;
     this.logger.log(`GET detail | ${detailUrl}`);
     return await axiosGet<KkphimShowResponse>(detailUrl);
   }

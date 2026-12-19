@@ -1,4 +1,4 @@
-import { bigint, index, pgTable, text, unique } from "drizzle-orm/pg-core";
+import { bigint, pgTable, text, unique } from "drizzle-orm/pg-core";
 import { timestamps } from "./common.js";
 import { providerContent } from "./provider_content.js";
 
@@ -8,9 +8,9 @@ export const subtitle = pgTable(
     id: text("id").primaryKey(),
     providerContentId: text("provider_content_id")
       .notNull()
-      .references(() => providerContent.id),
-    season: text("season"),
-    episode: text("episode"),
+      .references(() => providerContent.id, { onDelete: "cascade" }),
+    season: text("season").notNull().default("1"),
+    episode: text("episode").notNull().default("1"),
     url: text("url").notNull(),
     lang: text("lang").notNull(),
     subtitle: text("subtitle"),
@@ -24,12 +24,6 @@ export const subtitle = pgTable(
       table.season,
       table.episode,
       table.lang,
-    ),
-    index("idx_subtitle_provider_id").on(table.providerContentId),
-    index("idx_subtitle_provider_season_episode").on(
-      table.providerContentId,
-      table.season,
-      table.episode,
     ),
   ],
 );

@@ -1,5 +1,5 @@
-import { Context } from "hono";
-import { encodeConfig, UserConfig } from "../../lib/manifest.js";
+import type { Context } from "hono";
+import { UserConfig } from "../../lib/manifest.js";
 import { getTorboxStreamUrl } from "../../source/debrid/torbox.js";
 import {
   filterPixeldrainUrls,
@@ -12,8 +12,12 @@ import { getOrigin } from "../../utils/domain.js";
 
 class RedirectService {
   static getHosterRedirectApiUrl(url: string, config: UserConfig) {
-    const config64 = encodeConfig(config);
-    return `${getOrigin()}/${API}/${config64}/${REDIRECT}/${encodeURIComponent(url)}`;
+    // Only encode the TorBox key needed for redirect resolution (not mfpPass/email/etc.)
+    const minimalConfig = Buffer.from(
+      JSON.stringify({ tbKey: config.tbKey }),
+      "utf-8",
+    ).toString("base64url");
+    return `${getOrigin()}/${API}/${minimalConfig}/${REDIRECT}/${encodeURIComponent(url)}`;
   }
 
   static async resolveHosterRedirectUrl(
@@ -23,6 +27,7 @@ class RedirectService {
   ) {
     const torboxStreamUrl = await getTorboxStreamUrl(url, config);
     if (!torboxStreamUrl) return c.text("Not found torbox stream url", 404);
+    c.header("Cache-Control", "private, no-store");
     return c.redirect(torboxStreamUrl, 302);
   }
 

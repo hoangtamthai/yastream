@@ -1,9 +1,16 @@
 import type { ContentType } from "@stremio-addon/sdk";
-import { and, count, eq } from "drizzle-orm";
+import { and, count, eq, inArray, sql } from "drizzle-orm";
+import { uuidv7 } from "uuidv7";
 import type { ContentDetail } from "../source/meta.js";
 import { handleError } from "../utils/error.js";
-import { db } from "./drizzle.js";
-import { buildExcludedSet, dbLogger, dedupeByKey } from "./query/helpers.js";
+import { db, primaryDb } from "./drizzle.js";
+import {
+  buildCoalesceExcludedSet,
+  buildExcludedSet,
+  chunkArray,
+  dbLogger,
+  dedupeByKey,
+} from "./query/helpers.js";
 import { content, EContentInsert, type EContent } from "./schema/content.js";
 import { EKVInsert, kv } from "./schema/kv.js";
 import {
@@ -14,23 +21,30 @@ import {
 import { stream, StreamInsert } from "./schema/stream.js";
 import { subtitle, SubtitleInsert } from "./schema/subtitle.js";
 
-const KV_BATCH_SIZE = 500;
+const BATCH_SIZE = 500;
+type PrimaryDb = NonNullable<typeof primaryDb>;
+type DbExecutor = Pick<PrimaryDb, "insert" | "delete" | "select" | "update">;
 
-// CONTENT
-export async function upsertContent(
+function normalizeYear(year: number | undefined | null): number {
+  return typeof year === "number" &&
+    Number.isInteger(year) &&
+    year >= 1900 &&
+    year <= 2100
+    ? year
+    : new Date().getUTCFullYear();
+}
+
+function buildContentRow(
   id: string,
   contentData: ContentDetail,
   ttlMs: number,
-) {
-  if (!db) return;
-  const row: EContentInsert = {
+): EContentInsert {
+  return {
     id,
     title: contentData.title,
     altTitle: contentData.altTitle || null,
     overview: contentData.overview ?? null,
-    year: Number.isFinite(contentData.year)
-      ? contentData.year
-      : new Date().getFullYear(),
+    year: normalizeYear(contentData.year),
     type: contentData.type,
     imdbId: contentData.imdbId?.toString() || null,
     tmdbId: contentData.tmdbId?.toString() || null,
@@ -39,35 +53,94 @@ export async function upsertContent(
     background: contentData.background ?? contentData.thumbnail ?? null,
     logo: contentData.logo || null,
     genres: null,
-    ttl: Math.floor(ttlMs / 1000),
+    ttl: Math.floor(ttlMs),
   };
+}
+
+// CONTENT
+export async function upsertContent(
+  id: string,
+  contentData: ContentDetail,
+  ttlMs: number,
+) {
+  if (!primaryDb) return;
+  const row = buildContentRow(id, contentData, ttlMs);
 
   try {
-    await db
+    await primaryDb
       .insert(content)
       .values(row)
       .onConflictDoUpdate({
         target: content.id,
         set: {
-          title: row.title,
-          altTitle: row.altTitle,
-          overview: row.overview,
-          year: row.year,
-          type: row.type,
-          imdbId: row.imdbId,
-          tmdbId: row.tmdbId,
-          tvdbId: row.tvdbId,
-          poster: row.poster,
-          background: row.background,
-          logo: row.logo,
-          genres: row.genres,
-          ttl: row.ttl,
+          ...buildExcludedSet({
+            title: content.title,
+            year: content.year,
+            type: content.type,
+            ttl: content.ttl,
+          }),
+          ...buildCoalesceExcludedSet({
+            altTitle: content.altTitle,
+            overview: content.overview,
+            imdbId: content.imdbId,
+            tmdbId: content.tmdbId,
+            tvdbId: content.tvdbId,
+            poster: content.poster,
+            background: content.background,
+            logo: content.logo,
+            genres: content.genres,
+          }),
         },
       });
     dbLogger.debug(`Upserted content ${contentData.title}`);
   } catch (e) {
     handleError(e, dbLogger, `Failed to upsert content ${contentData.title}`);
   }
+}
+
+export async function upsertContentByTmdb(
+  contentData: ContentDetail,
+  ttlMs: number,
+): Promise<string | null> {
+  if (!primaryDb) return null;
+  const tmdbId = contentData.tmdbId?.toString() || contentData.id;
+  if (!tmdbId) return null;
+
+  const numericTmdb = Number(tmdbId);
+  const contentInput: ContentDetail =
+    Number.isFinite(numericTmdb) && numericTmdb > 0
+      ? { ...contentData, tmdbId: numericTmdb }
+      : contentData;
+  const row = buildContentRow(uuidv7(), contentInput, ttlMs);
+  row.tmdbId = tmdbId;
+
+  const [saved] = await primaryDb
+    .insert(content)
+    .values(row)
+    .onConflictDoUpdate({
+      target: [content.tmdbId, content.type],
+      set: {
+        ...buildExcludedSet({
+          title: content.title,
+          year: content.year,
+          ttl: content.ttl,
+        }),
+        ...buildCoalesceExcludedSet({
+          altTitle: content.altTitle,
+          overview: content.overview,
+          imdbId: content.imdbId,
+          tvdbId: content.tvdbId,
+          poster: content.poster,
+          background: content.background,
+          logo: content.logo,
+          genres: content.genres,
+        }),
+      },
+    })
+    .returning({ id: content.id });
+
+  dbLogger.debug(`Upserted content by TMDB ${contentData.title}`);
+  return saved?.id ?? null;
 }
 
 export async function getContentByTmdb(
@@ -85,20 +158,45 @@ export async function getContentByTmdb(
 
 /**
  * Look up a parent content record (and all sibling provider_content rows)
- * from a prefixed provider_content.id such as "kisskh:12345".
+ * from a prefixed provider_content.id such as "kisskh:12345" in a single query.
  */
 export async function getProviderContentsById(providerContentId: string) {
   if (!db || !providerContentId) return;
-  const pc = await getProviderContentById(providerContentId);
-  if (!pc?.contentId) return;
-  return db.query.content.findFirst({
+  const pc = await db.query.providerContent.findFirst({
     where: {
-      id: pc.contentId,
+      id: providerContentId,
+    },
+    columns: {
+      id: true,
+      contentId: true,
+      provider: true,
+      externalId: true,
+      title: true,
+      year: true,
     },
     with: {
-      providerContent: true,
+      content: {
+        columns: {
+          id: true,
+          title: true,
+          year: true,
+          imdbId: true,
+          tmdbId: true,
+          tvdbId: true,
+        },
+        with: {
+          providerContent: {
+            columns: {
+              provider: true,
+              externalId: true,
+              title: true,
+            },
+          },
+        },
+      },
     },
   });
+  return pc;
 }
 
 export async function getContentJoinProviderById(
@@ -123,8 +221,22 @@ export async function getContentJoinProviderById(
       type,
       OR: orFilters,
     },
+    columns: {
+      id: true,
+      title: true,
+      year: true,
+      imdbId: true,
+      tmdbId: true,
+      tvdbId: true,
+    },
     with: {
-      providerContent: true,
+      providerContent: {
+        columns: {
+          provider: true,
+          externalId: true,
+          title: true,
+        },
+      },
     },
   });
 }
@@ -133,34 +245,49 @@ export async function getContentJoinProviderById(
 export async function upsertProviderContent(
   providerContentData: ProviderContentInsert,
 ) {
-  if (!db) return;
-  const row: ProviderContentInsert = {
-    ...providerContentData,
-    year: Number.isFinite(providerContentData.year)
-      ? providerContentData.year
-      : new Date().getFullYear(),
-  };
+  await upsertProviderContents([providerContentData]);
+}
+
+export async function upsertProviderContents(
+  rows: ProviderContentInsert[],
+) {
+  if (!primaryDb || rows.length === 0) return;
+  const deduped = dedupeByKey(rows, (r) => r.id).map((row) => ({
+    ...row,
+    year: normalizeYear(row.year),
+  }));
 
   try {
-    await db
-      .insert(providerContent)
-      .values(row)
-      .onConflictDoUpdate({
-        target: providerContent.id,
-        set: {
-          provider: row.provider,
-          contentId: row.contentId,
-          externalId: row.externalId,
-          title: row.title,
-          year: row.year,
-          type: row.type,
-          image: row.image,
-          ttl: row.ttl,
-        },
-      });
-    dbLogger.debug(`Upserted provider_content ${row.id} ${row.title}`);
+    for (const batch of chunkArray(deduped, BATCH_SIZE)) {
+      await primaryDb
+        .insert(providerContent)
+        .values(batch)
+        .onConflictDoUpdate({
+          target: providerContent.id,
+          set: {
+            ...buildExcludedSet({
+              provider: providerContent.provider,
+              externalId: providerContent.externalId,
+              title: providerContent.title,
+              year: providerContent.year,
+              type: providerContent.type,
+              ttl: providerContent.ttl,
+            }),
+            ...buildCoalesceExcludedSet({
+              contentId: providerContent.contentId,
+              image: providerContent.image,
+            }),
+          },
+        });
+    }
+    dbLogger.debug(`Upserted ${deduped.length} provider_content row(s)`);
   } catch (e) {
-    handleError(e, dbLogger, `Failed to upsert provider_content ${row.title}`);
+    handleError(
+      e,
+      dbLogger,
+      `Failed to upsert provider_content ${deduped[0]?.title}`,
+    );
+    throw e;
   }
 }
 
@@ -178,35 +305,42 @@ export async function getProviderContentById(
 
 export async function getCountProviderContent() {
   if (!db) return;
-  return db
-    .select({ count: count(providerContent.id) })
-    .from(providerContent);
+  return db.select({ count: count() }).from(providerContent);
 }
 
 // STREAMS
 export async function upsertStream(rows: StreamInsert[]) {
-  if (!db || rows.length === 0) return;
-  const deduped = dedupeByKey(rows, (r) => r.url || r.id);
+  if (!primaryDb || rows.length === 0) return;
+  const validRows = rows.filter((r) => Boolean(r.url));
+  if (validRows.length === 0) return;
+  const deduped = dedupeByKey(validRows, (r) => r.url);
+
   try {
-    await db
-      .insert(stream)
-      .values(deduped)
-      .onConflictDoUpdate({
-        target: stream.url,
-        set: buildExcludedSet({
-          providerContentId: stream.providerContentId,
-          provider: stream.provider,
-          externalId: stream.externalId,
-          season: stream.season,
-          episode: stream.episode,
-          playlist: stream.playlist,
-          hash: stream.hash,
-          resolution: stream.resolution,
-          size: stream.size,
-          duration: stream.duration,
-          ttl: stream.ttl,
-        }),
-      });
+    for (const batch of chunkArray(deduped, BATCH_SIZE)) {
+      await primaryDb
+        .insert(stream)
+        .values(batch)
+        .onConflictDoUpdate({
+          target: stream.url,
+          set: {
+            ...buildExcludedSet({
+              providerContentId: stream.providerContentId,
+              provider: stream.provider,
+              externalId: stream.externalId,
+              season: stream.season,
+              episode: stream.episode,
+              ttl: stream.ttl,
+            }),
+            ...buildCoalesceExcludedSet({
+              playlist: stream.playlist,
+              hash: stream.hash,
+              resolution: stream.resolution,
+              size: stream.size,
+              duration: stream.duration,
+            }),
+          },
+        });
+    }
     const row = deduped[0];
     dbLogger.debug(
       `Upserted streams ${row?.providerContentId}:${row?.season}:${row?.episode}`,
@@ -218,6 +352,21 @@ export async function upsertStream(rows: StreamInsert[]) {
       dbLogger,
       `Failed to upsert streams ${row?.providerContentId}:${row?.season}:${row?.episode}`,
     );
+    throw e;
+  }
+}
+
+export async function updateStreamMetadata(
+  id: string,
+  fields: Partial<
+    Pick<StreamInsert, "resolution" | "size" | "duration" | "ttl">
+  >,
+) {
+  if (!primaryDb || !id) return;
+  try {
+    await primaryDb.update(stream).set(fields).where(eq(stream.id, id));
+  } catch (e) {
+    handleError(e, dbLogger, `Failed to update stream metadata ${id}`);
   }
 }
 
@@ -238,7 +387,22 @@ export async function getStreamsJoinProvider(
 ) {
   if (!db || !id) return [];
   return db
-    .select()
+    .select({
+      stream: {
+        id: stream.id,
+        url: stream.url,
+        ttl: stream.ttl,
+        updatedAt: stream.updatedAt,
+        size: stream.size,
+        duration: stream.duration,
+        resolution: stream.resolution,
+      },
+      provider_content: {
+        provider: providerContent.provider,
+        title: providerContent.title,
+        year: providerContent.year,
+      },
+    })
     .from(stream)
     .innerJoin(
       providerContent,
@@ -255,26 +419,31 @@ export async function getStreamsJoinProvider(
 
 export async function getCountStream() {
   if (!db) return;
-  return db.select({ count: count(stream.id) }).from(stream);
+  return db.select({ count: count() }).from(stream);
 }
 
 export async function deleteStream(id: string) {
-  if (!db || !id) return;
+  await deleteStreams([id]);
+}
+
+export async function deleteStreams(ids: string[]) {
+  if (!primaryDb || ids.length === 0) return;
   try {
-    await db.delete(stream).where(eq(stream.id, id));
+    for (const batch of chunkArray(ids, BATCH_SIZE)) {
+      await primaryDb.delete(stream).where(inArray(stream.id, batch));
+    }
   } catch (e) {
-    handleError(e, dbLogger, `Failed to delete stream ${id}`);
+    handleError(e, dbLogger, `Failed to delete streams`);
   }
 }
 
 // SUBTITLES
-export async function upsertSubtitles(subtitleRows: SubtitleInsert[]) {
-  if (!db || subtitleRows.length === 0) return;
-  const deduped = dedupeByKey(
-    subtitleRows,
-    (s) => `${s.providerContentId}:${s.season ?? ""}:${s.episode ?? ""}:${s.lang}`,
-  );
-  const rows = deduped.map((s) => ({
+export async function upsertSubtitles(
+  subtitleRows: SubtitleInsert[],
+  txDb: DbExecutor | undefined = primaryDb ?? undefined,
+) {
+  if (!txDb || subtitleRows.length === 0) return;
+  const normalized = subtitleRows.map((s) => ({
     id: s.id,
     providerContentId: s.providerContentId,
     url: s.url,
@@ -284,24 +453,35 @@ export async function upsertSubtitles(subtitleRows: SubtitleInsert[]) {
     subtitle: s.subtitle ?? null,
     ttl: s.ttl ?? null,
   }));
+  const dedupedByComposite = dedupeByKey(
+    normalized,
+    (s) => `${s.providerContentId}:${s.season}:${s.episode}:${s.lang}`,
+  );
+  const rows = dedupeByKey(dedupedByComposite, (s) => s.url);
 
   try {
-    await db
-      .insert(subtitle)
-      .values(rows)
-      .onConflictDoUpdate({
-        target: [
-          subtitle.providerContentId,
-          subtitle.season,
-          subtitle.episode,
-          subtitle.lang,
-        ],
-        set: buildExcludedSet({
-          url: subtitle.url,
-          subtitle: subtitle.subtitle,
-          ttl: subtitle.ttl,
-        }),
-      });
+    for (const batch of chunkArray(rows, BATCH_SIZE)) {
+      await txDb
+        .insert(subtitle)
+        .values(batch)
+        .onConflictDoUpdate({
+          target: [
+            subtitle.providerContentId,
+            subtitle.season,
+            subtitle.episode,
+            subtitle.lang,
+          ],
+          set: {
+            ...buildExcludedSet({
+              url: subtitle.url,
+              ttl: subtitle.ttl,
+            }),
+            ...buildCoalesceExcludedSet({
+              subtitle: subtitle.subtitle,
+            }),
+          },
+        });
+    }
     const row = rows[0];
     dbLogger.debug(
       `Upserted subtitles ${row?.providerContentId}:${row?.season}:${row?.episode}`,
@@ -313,6 +493,7 @@ export async function upsertSubtitles(subtitleRows: SubtitleInsert[]) {
       dbLogger,
       `Failed to upsert subtitles ${row?.providerContentId}:${row?.season}:${row?.episode}`,
     );
+    throw e;
   }
 }
 
@@ -333,7 +514,19 @@ export async function getSubtitlesJoinProvider(
 ) {
   if (!db || !id) return [];
   return db
-    .select()
+    .select({
+      subtitle: {
+        id: subtitle.id,
+        url: subtitle.url,
+        lang: subtitle.lang,
+        ttl: subtitle.ttl,
+        updatedAt: subtitle.updatedAt,
+      },
+      hasSubtitle: sql<boolean>`${subtitle.subtitle} IS NOT NULL AND ${subtitle.subtitle} <> ''`,
+      provider_content: {
+        provider: providerContent.provider,
+      },
+    })
     .from(subtitle)
     .innerJoin(
       providerContent,
@@ -348,39 +541,73 @@ export async function getSubtitlesJoinProvider(
     );
 }
 
+export async function getSubtitlesForSync(
+  providerContentId: string,
+  season: number,
+  episode: number,
+) {
+  if (!primaryDb || !providerContentId) return [];
+  return primaryDb
+    .select({
+      id: subtitle.id,
+      lang: subtitle.lang,
+      url: subtitle.url,
+      subtitle: subtitle.subtitle,
+    })
+    .from(subtitle)
+    .where(
+      and(
+        eq(subtitle.providerContentId, providerContentId),
+        eq(subtitle.season, season.toString()),
+        eq(subtitle.episode, episode.toString()),
+      ),
+    );
+}
+
 export async function getCountSubtitles() {
   if (!db) return;
-  return db.select({ count: count(subtitle.id) }).from(subtitle);
+  return db.select({ count: count() }).from(subtitle);
 }
 
 export async function deleteSubtitle(id: string) {
-  if (!db || !id) return;
+  await deleteSubtitles([id]);
+}
+
+export async function deleteSubtitles(
+  ids: string[],
+  txDb: DbExecutor | undefined = primaryDb ?? undefined,
+) {
+  if (!txDb || ids.length === 0) return;
   try {
-    await db.delete(subtitle).where(eq(subtitle.id, id));
+    for (const batch of chunkArray(ids, BATCH_SIZE)) {
+      await txDb.delete(subtitle).where(inArray(subtitle.id, batch));
+    }
   } catch (e) {
-    handleError(e, dbLogger, `Failed to delete subtitle ${id}`);
+    handleError(e, dbLogger, `Failed to delete subtitles`);
+    throw e;
   }
 }
 
 // KV
 export async function setKvs(kvs: EKVInsert[]) {
-  if (!db || kvs.length === 0) return;
+  if (!primaryDb || kvs.length === 0) return;
   const deduped = dedupeByKey(kvs, (item) => item.key);
   try {
-    for (let i = 0; i < deduped.length; i += KV_BATCH_SIZE) {
-      const batch = deduped.slice(i, i + KV_BATCH_SIZE);
-      await db
-        .insert(kv)
-        .values(batch)
-        .onConflictDoUpdate({
-          target: kv.key,
-          set: buildExcludedSet({
-            value: kv.value,
-            size: kv.size,
-            expiresAt: kv.expiresAt,
-          }),
-        });
-    }
+    await primaryDb.transaction(async (tx) => {
+      for (const batch of chunkArray(deduped, BATCH_SIZE)) {
+        await tx
+          .insert(kv)
+          .values(batch)
+          .onConflictDoUpdate({
+            target: kv.key,
+            set: buildExcludedSet({
+              value: kv.value,
+              size: kv.size,
+              expiresAt: kv.expiresAt,
+            }),
+          });
+      }
+    });
   } catch (e) {
     handleError(e, dbLogger, `Failed to upsert kvs`);
   }

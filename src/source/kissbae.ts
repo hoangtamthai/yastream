@@ -9,14 +9,15 @@ import {
 } from "@stremio-addon/sdk";
 import axios from "axios";
 import * as cheerio from "cheerio";
-import https from "https";
+import https from "node:https";
 import { Prefix, UserConfig } from "../lib/manifest.js";
 import ProviderService from "../service/provider/provider-service.js";
 import { axiosGet } from "../utils/axios.js";
 import { cache, TTL_MS } from "../utils/cache.js";
+import { mapWithConcurrency } from "../utils/concurrency.js";
 import { KISSBAE_ORIGIN, VIDBOLT_ORIGIN } from "../utils/constant.js";
 import { handleError } from "../utils/error.js";
-import { formatStreamTitle } from "../utils/format.js";
+import { formatStreamTitle, safeParseYear } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
 import { probeStreamInfo } from "../utils/info.js";
 import { ContentDetail } from "./meta.js";
@@ -148,18 +149,17 @@ export class KissbaeScraper extends BaseProvider {
       const results = (data?.results ?? []).filter((item) =>
         this.matchesType(item, args.type),
       );
-      return await Promise.all(
-        results.map((item) =>
-          this.toMetaPreview(
-            {
-              slug: item.slug,
-              title: item.title,
-              poster: item.posterPath,
-              year: item.year,
-            },
-            args.type,
-            config,
-          ),
+      return await mapWithConcurrency(results, 5, (item) =>
+        this.toMetaPreview(
+          {
+            slug: item.slug,
+            title: item.title,
+            poster: item.posterPath,
+            year: item.year,
+          },
+          args.type,
+          config,
+          false,
         ),
       );
     } catch (error) {
@@ -184,8 +184,8 @@ export class KissbaeScraper extends BaseProvider {
       const html = await axiosGet<string>(url);
       if (!html) return [];
       const items = parseBrowseItems(html);
-      return await Promise.all(
-        items.map((item) => this.toMetaPreview(item, type, config)),
+      return await mapWithConcurrency(items, 5, (item) =>
+        this.toMetaPreview(item, type, config, true),
       );
     } catch (error) {
       handleError(error, this.logger, `Failed to get catalog ${args.id}`);
@@ -200,17 +200,18 @@ export class KissbaeScraper extends BaseProvider {
     try {
       const slug = content.kissbaeId;
       if (!slug) return null;
-      const detail = await this.getDetail(slug);
+      const detail = await this.getDetail(slug, true);
       if (!detail) return null;
       const title = content.title || detail.title;
       const poster = content.thumbnail || detail.poster;
       const background = content.background || detail.backdrop;
-      const year = detail.year || new Date().getFullYear();
-      const episodes = parseWatchEpisodes(detail.watchHtml, slug);
+      const year = safeParseYear(detail.year);
+      const released = `${year}-01-01T00:00:00.000Z`;
+      const episodes = detail.episodes ?? [1];
       const videos: MetaVideo[] = episodes.map((episode) => ({
         id: `${Prefix.KISSBAE}:${slug}:1:${episode}`,
         title: `${title} Episode ${episode}`,
-        released: new Date(`${year}-01-01`).toISOString(),
+        released,
         season: 1,
         episode,
         thumbnail: poster,
@@ -264,7 +265,7 @@ export class KissbaeScraper extends BaseProvider {
       const resolved = await this.resolveVidbolt(embedUrl);
       if (!resolved?.sources?.length) return [];
 
-      const streams = await Promise.all(
+      const settled = await Promise.allSettled(
         resolved.sources.map(async (source) => {
           const info = config.info
             ? await probeStreamInfo(source.url)
@@ -292,6 +293,10 @@ export class KissbaeScraper extends BaseProvider {
           return stream;
         }),
       );
+      const streams = settled
+        .filter((r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled")
+        .map((r) => r.value);
+
       if (streams.length > 0) cache.set(streamKey, streams, TTL_MS.stream);
       return streams;
     } catch (error) {
@@ -341,16 +346,24 @@ export class KissbaeScraper extends BaseProvider {
 
   async getDetail(
     slug: string,
-  ): Promise<(KissbaeDetail & { watchHtml: string }) | null> {
-    const cacheKey = `kissbae:detail:${slug}`;
-    const cached = cache.get(cacheKey);
+    includeEpisodes = false,
+  ): Promise<(KissbaeDetail & { episodes?: number[] }) | null> {
+    const cacheKey = `kissbae:detail:${slug}:${includeEpisodes ? "ep" : "info"}`;
+    const cached = cache.get(cacheKey) as
+      | (KissbaeDetail & { episodes?: number[] })
+      | null;
     if (cached) return cached;
 
-    // Fetch movie page and watch page in parallel
-    const [movieHtml, watchHtml] = await Promise.all([
-      axiosGet<string>(`${this.baseUrl}/movie/${slug}`),
-      axiosGet<string>(`${this.baseUrl}/watch/${slug}`),
-    ]);
+    const encodedSlug = encodeURIComponent(slug);
+    const [movieHtml, watchHtml] = includeEpisodes
+      ? await Promise.all([
+          axiosGet<string>(`${this.baseUrl}/movie/${encodedSlug}`),
+          axiosGet<string>(`${this.baseUrl}/watch/${encodedSlug}`),
+        ])
+      : [
+          await axiosGet<string>(`${this.baseUrl}/movie/${encodedSlug}`),
+          null,
+        ];
     if (!movieHtml) return null;
 
     const jsonLd = parseJsonLd(movieHtml) ?? {};
@@ -361,18 +374,17 @@ export class KissbaeScraper extends BaseProvider {
     const backdrop = this.imageUrl(
       typeof images[1] === "string" ? images[1] : "",
     );
-    const parsedYear = jsonLd.datePublished
-      ? new Date(jsonLd.datePublished as string).getFullYear()
-      : NaN;
-    const detail = {
+    const detail: KissbaeDetail & { episodes?: number[] } = {
       slug,
       title: (jsonLd.name as string) || slug,
       description: (jsonLd.description as string) || "",
       poster,
       backdrop,
-      year: Number.isFinite(parsedYear) ? parsedYear : new Date().getFullYear(),
+      year: safeParseYear(jsonLd.datePublished as string | undefined),
       genres: Array.isArray(jsonLd.genre) ? jsonLd.genre.map(String) : [],
-      watchHtml: watchHtml ?? "",
+      ...(includeEpisodes
+        ? { episodes: parseWatchEpisodes(watchHtml ?? "", slug) }
+        : {}),
     };
     cache.set(cacheKey, detail, TTL_MS.content);
     return detail;
@@ -395,7 +407,7 @@ export class KissbaeScraper extends BaseProvider {
       slug: item.slug,
       title: item.title,
       poster: item.posterPath,
-      year: item.year ?? new Date().getFullYear(),
+      year: item.year ?? new Date().getUTCFullYear(),
     }));
     try {
       const [match] = matchTitle(candidates, title, year, season ?? 1, altTitle);
@@ -448,6 +460,7 @@ export class KissbaeScraper extends BaseProvider {
     item: KissbaeItem,
     type: ContentType,
     config: UserConfig,
+    saveToDb = true,
   ): Promise<MetaPreview> {
     const tmdbId = slugTmdbId(item.slug);
     const tmdbDetail = tmdbId ? await tmdb.getDetailTmdb(tmdbId, type) : null;
@@ -461,6 +474,7 @@ export class KissbaeScraper extends BaseProvider {
         sitePoster: this.imageUrl(item.poster),
         ...(item.year !== undefined ? { year: item.year } : {}),
         tmdbDetail,
+        saveToDb,
       },
       config,
     );

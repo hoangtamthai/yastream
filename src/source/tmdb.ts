@@ -1,11 +1,10 @@
 import { ContentType } from "@stremio-addon/sdk";
 import { AxiosRequestConfig } from "axios";
-import { URLSearchParams } from "url";
 import { axiosGet } from "../utils/axios.js";
 import { TMDB_HOST } from "../utils/constant.js";
 import { ENV } from "../utils/env.js";
 import { handleError, TmdbError } from "../utils/error.js";
-import { extractTitle } from "../utils/format.js";
+import { extractTitle, safeParseYear } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
 import { sanitizeUrl } from "../utils/logger.js";
 import { getProxyUrl } from "../utils/proxy/proxy.js";
@@ -83,11 +82,8 @@ interface TmdbSearchResponse<T> {
   results: T[];
 }
 
-function parseYear(dateStr?: string): number {
-  if (!dateStr) return new Date().getFullYear();
-  const y = new Date(dateStr).getFullYear();
-  return Number.isFinite(y) ? y : new Date().getFullYear();
-}
+const IMDB_ID_REGEX = /^tt\d+$/;
+const NUMERIC_ID_REGEX = /^\d+$/;
 
 class TMDBService extends BaseMeta {
   private apiKey: string = ENV.TMDB_API_KEY;
@@ -116,7 +112,7 @@ class TMDBService extends BaseMeta {
       title,
       overview: record.overview,
       thumbnail: this.buildPosterUrl(record.poster_path),
-      year: parseYear(dateStr),
+      year: safeParseYear(dateStr),
       type,
       tmdbId: record.id,
     };
@@ -163,17 +159,32 @@ class TMDBService extends BaseMeta {
   ): Promise<ContentDetail | null> {
     try {
       const endpoint = type === "series" ? "/search/tv" : "/search/movie";
-      const params: Record<string, any> = year
-        ? { query: title, year }
-        : { query: title };
-      const response = await this._getRequest<
-        TmdbSearchResponse<TmdbMovieResult | TmdbTvResult>
-      >(endpoint, params);
-      const candidates = (response.results ?? []).map((item) =>
-        this.mapTmdbRecord(item, type),
-      );
-      const [matched] = matchTitle<ContentDetail>(candidates, title, year);
+      const matchFromSearch = async (searchYear?: number) => {
+        const params: Record<string, any> = searchYear
+          ? { query: title, year: searchYear }
+          : { query: title };
+        const response = await this._getRequest<
+          TmdbSearchResponse<TmdbMovieResult | TmdbTvResult>
+        >(endpoint, params);
+        const candidates = (response.results ?? []).map((item) =>
+          this.mapTmdbRecord(item, type),
+        );
+        if (candidates.length === 0) return null;
+        try {
+          const [matched] = matchTitle<ContentDetail>(candidates, title, year);
+          return matched ?? null;
+        } catch {
+          return null;
+        }
+      };
+
+      let matched = await matchFromSearch(year);
+      if (!matched && year !== undefined) {
+        // Retry once without strict year filter for ±1 year mismatches
+        matched = await matchFromSearch(undefined);
+      }
       if (!matched) return null;
+
       this.logger.log(
         `Found | ${matched.title} ${matched.year} ${matched.imdbId || ""}`,
       );
@@ -189,10 +200,11 @@ class TMDBService extends BaseMeta {
     imdbId: string,
     type: ContentType,
   ): Promise<ContentDetail | null> {
+    if (!IMDB_ID_REGEX.test(imdbId)) return null;
     const resolvedType = type === "series" ? "series" : "movie";
     try {
       const response: TmdbFindResponse = await this._getRequest(
-        `/find/${imdbId}`,
+        `/find/${encodeURIComponent(imdbId)}`,
         { external_source: "imdb_id" },
       );
       const record =
@@ -212,10 +224,14 @@ class TMDBService extends BaseMeta {
     tmdbId: string,
     type: ContentType,
   ): Promise<ContentDetail | null> {
+    if (!NUMERIC_ID_REGEX.test(tmdbId)) return null;
     const resolvedType = type === "series" ? "series" : "movie";
     this.logger.debug(`ID ${tmdbId}`);
     try {
-      const path = resolvedType === "series" ? `/tv/${tmdbId}` : `/movie/${tmdbId}`;
+      const path =
+        resolvedType === "series"
+          ? `/tv/${encodeURIComponent(tmdbId)}`
+          : `/movie/${encodeURIComponent(tmdbId)}`;
       const record = await this._getRequest<
         TmdbMovieImagesExternalId | TmdbTvImagesExternalId
       >(`${path}?append_to_response=images,external_ids`);

@@ -69,6 +69,13 @@ export default defineConfig({
     ],
     environment: "node",
     globals: true,
-    env: process.env,
+    env: {
+      ...process.env,
+      TMDB_API_KEY: process.env.TMDB_API_KEY || "test-tmdb-key",
+      DATABASE_ENABLED: "false",
+      WARM_CACHE: "false",
+      UMAMI_ENABLED: "false",
+      PROMETHEUS_ENABLED: "false",
+    },
   },
 });

@@ -7,7 +7,7 @@ import {
 } from "../../utils/browser/flaresolverr.js";
 import { OuoError } from "../../utils/error.js";
 import { Logger } from "../../utils/logger.js";
-import { matchesAnyHost } from "../../utils/url-validation.js";
+import { isSafePublicUrl, matchesAnyHost } from "../../utils/url-validation.js";
 
 export const OUO_HOSTS = ["ouo.io", "ouo.press"];
 
@@ -20,6 +20,10 @@ export async function getOuoFinalUrl(url: string, session: string = "ouo") {
   const dbOuo = await getOuo(id);
   if (dbOuo?.redirectedUrl) {
     return dbOuo.redirectedUrl;
+  }
+
+  if (!isSafePublicUrl(url)) {
+    throw new OuoError("Unsafe ouo URL");
   }
 
   logger.log(`Get final url with flaresolverr | ${url}`);
@@ -36,7 +40,9 @@ export async function getOuoFinalUrl(url: string, session: string = "ouo") {
       maxTimeout: 20000,
       cmd,
     };
-    if (postData) payload.postData = postData;
+    if (cmd === "request.post" && postData) {
+      payload.postData = postData;
+    }
 
     const data = await sendFlareSolverr(payload);
     const content = data?.solution?.response;
@@ -58,22 +64,41 @@ export async function getOuoFinalUrl(url: string, session: string = "ouo") {
     const method = form.attr("method");
     if (!action) throw new OuoError("No redirect url or form action");
 
+    let resolvedAction: URL;
+    try {
+      resolvedAction = new URL(action, currentUrl);
+    } catch {
+      throw new OuoError("Invalid form action URL");
+    }
+    if (!isSafePublicUrl(resolvedAction.toString())) {
+      throw new OuoError("Unsafe form action URL");
+    }
+
     const params = new URLSearchParams();
-    const token = String($('input[name="_token"]').val() ?? "");
+    const token = String(form.find('input[name="_token"]').val() ?? "");
     const cfTurnstile = String(
-      $('input[name="cf-turnstile-response"]').val() ?? "",
+      form.find('input[name="cf-turnstile-response"]').val() ?? "",
     );
-    const xToken = String($('input[name="x-token"]').val() ?? "");
-    const vToken = String($('input[name="v-token"]').val() ?? "");
+    const xToken = String(form.find('input[name="x-token"]').val() ?? "");
+    const vToken = String(form.find('input[name="v-token"]').val() ?? "");
 
     params.set("_token", token);
     if (cfTurnstile) params.set("cf-turnstile-response", cfTurnstile);
     params.set("x-token", xToken);
     if (vToken) params.set("v-token", vToken);
 
-    currentUrl = action;
-    cmd = method?.toUpperCase() === "POST" ? "request.post" : "request.get";
-    postData = params.toString();
+    if (method?.toUpperCase() === "POST") {
+      cmd = "request.post";
+      currentUrl = resolvedAction.toString();
+      postData = params.toString();
+    } else {
+      cmd = "request.get";
+      for (const [k, v] of params.entries()) {
+        resolvedAction.searchParams.set(k, v);
+      }
+      currentUrl = resolvedAction.toString();
+      postData = undefined;
+    }
   }
 
   if (finalUrl && !matchesAnyHost(finalUrl, OUO_HOSTS)) {

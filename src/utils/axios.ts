@@ -6,11 +6,12 @@ import axios, {
   HttpStatusCode,
   RawAxiosRequestHeaders,
 } from "axios";
-import EventEmitter from "events";
-import https from "https";
+import http from "node:http";
+import https from "node:https";
 import { decryptString } from "../source/onetouchtv-crypto.js";
 import { FlareSolverrCookie, getFlareSolverr } from "./browser/flaresolverr.js";
 import { cache, TTL_MS } from "./cache.js";
+import { createSingleflight } from "./concurrency.js";
 import {
   DECRYPTIT_HOST,
   DECRYPTIT_ORIGIN,
@@ -26,13 +27,20 @@ import {
   VIEWCRATE_HOST,
   VIEWCRATE_ORIGIN,
 } from "./constant.js";
+import { hashSHA256 } from "./crypto.js";
 import { ENV } from "./env.js";
 import { FlareSolverrError, RateLimitError } from "./error.js";
 import { formatError, Logger, sanitizeUrl } from "./logger.js";
 import { getWebshareProxyConfig } from "./proxy/webshare.js";
 import { matchesAnyHost, matchesHost } from "./url-validation.js";
 
-EventEmitter.defaultMaxListeners = 23;
+const httpAgent = new http.Agent({
+  keepAlive: true,
+  maxSockets: 20,
+  maxFreeSockets: 10,
+  timeout: 60000,
+});
+
 const httpsAgent = new https.Agent({
   keepAlive: true,
   maxSockets: 20,
@@ -45,6 +53,7 @@ function createClient(
   proxy?: AxiosProxyConfig,
 ): AxiosInstance {
   const axiosConfig: AxiosRequestConfig = {
+    httpAgent,
     httpsAgent,
     headers,
   };
@@ -56,7 +65,7 @@ const defaultClient = createClient({
   "User-Agent": ENV.USER_AGENT,
   Accept: "application/json",
   "Accept-Language": "en-US,en;q=0.5",
-  "Accept-Encoding": "gzip, deflate",
+  "Accept-Encoding": "gzip, deflate, br, zstd",
   Connection: "keep-alive",
   "Upgrade-Insecure-Requests": "1",
 });
@@ -85,22 +94,24 @@ const decryptitClient = createClient({
   Accept: "application/json, text/javascript, */*",
   "Accept-Language": "en-US,en;q=0.5",
   "X-Requested-With": "XMLHttpRequest",
-  Host: DECRYPTIT_HOST,
   Origin: DECRYPTIT_ORIGIN,
   Connection: "keep-alive",
   Referer: `${DECRYPTIT_ORIGIN}/`,
 });
 
-const gofileClient = createClient({
+const gofileHeaders: Record<string, string> = {
   "User-Agent": ENV.USER_AGENT,
   Accept: "application/json",
   Origin: GOFILE_ORIGIN,
   Connection: "keep-alive",
   Referer: `${GOFILE_ORIGIN}/`,
-  Authorization: `Bearer ${ENV.GOFILE_TOKEN}`,
   "X-Website-Token":
     "4d3b34b24ce25cd943a73caf8c59f29d65a61ec11370f3630d53bc2dd37e42e9",
-});
+};
+if (ENV.GOFILE_TOKEN) {
+  gofileHeaders.Authorization = `Bearer ${ENV.GOFILE_TOKEN}`;
+}
+const gofileClient = createClient(gofileHeaders);
 
 const kisskhClient = createClient(
   {
@@ -110,7 +121,7 @@ const kisskhClient = createClient(
   getWebshareProxyConfig(),
 );
 
-const onetouchtvHost = Buffer.from("YXBpMy5kZXZjb3JwLm1l=", "base64").toString(
+const onetouchtvHost = Buffer.from("YXBpMy5kZXZjb3JwLm1l", "base64").toString(
   "utf-8",
 );
 const onetouchtvClient = createClient(
@@ -123,7 +134,9 @@ const onetouchtvClient = createClient(
   getWebshareProxyConfig(),
 );
 onetouchtvClient.interceptors.response.use((response) => {
-  response.data = decryptString(response.data);
+  if (typeof response.data === "string" && response.data.length > 0) {
+    response.data = decryptString(response.data);
+  }
   return response;
 });
 
@@ -141,22 +154,35 @@ const KISSKH_HOSTS = ENV.KISSKH_URLS.map((url) => new URL(url).hostname);
 const GOFILE_HOSTS = [GOFILE_HOST, GOFILE_API_HOST];
 
 function getClient(url: string) {
+  let hostname = "";
+  let pathname = "";
+  try {
+    const parsed = new URL(url);
+    hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    pathname = parsed.pathname;
+  } catch {
+    return defaultClient;
+  }
+
   switch (true) {
-    case matchesAnyHost(url, KISSKH_HOSTS):
+    case matchesAnyHost(hostname, KISSKH_HOSTS):
       return kisskhClient;
-    case matchesHost(url, onetouchtvHost):
+    case matchesHost(hostname, onetouchtvHost):
       return onetouchtvClient;
-    case matchesHost(url, TMDB_HOST):
+    case matchesHost(hostname, TMDB_HOST):
+    case ENV.PROXY_TMDB &&
+      pathname.startsWith("/") &&
+      matchesHost(pathname.slice(1), TMDB_HOST):
       return tmdbClient;
-    case matchesHost(url, MKVDRAMA_HOST):
+    case matchesHost(hostname, MKVDRAMA_HOST):
       return mkvdramaClient;
-    case matchesHost(url, VIEWCRATE_HOST):
+    case matchesHost(hostname, VIEWCRATE_HOST):
       return viewcrateClient;
-    case matchesHost(url, FILECRYPT_HOST):
+    case matchesHost(hostname, FILECRYPT_HOST):
       return filecryptClient;
-    case matchesHost(url, DECRYPTIT_HOST):
+    case matchesHost(hostname, DECRYPTIT_HOST):
       return decryptitClient;
-    case matchesAnyHost(url, GOFILE_HOSTS):
+    case matchesAnyHost(hostname, GOFILE_HOSTS):
       return gofileClient;
     default:
       return defaultClient;
@@ -174,19 +200,28 @@ const cacheClients = new Set<AxiosInstance>([
 ]);
 
 const logger = new Logger("AXIOS");
+const getSingleflight = createSingleflight();
+const headSingleflight = createSingleflight();
 
-let kisskhCookiePromise: Promise<{
+interface KisskhSession {
   cookies: FlareSolverrCookie[] | null;
   userAgent: string | null;
-}> | null = null;
+}
 
-async function getKisskhSessionHeaders(
-  url: string,
-): Promise<{ cookies: FlareSolverrCookie[] | null; userAgent: string | null }> {
-  const cookies: FlareSolverrCookie[] | null = cache.get("kisskh:cookies");
-  const userAgent: string | null = cache.get("kisskh:userAgent");
-  if (!ENV.KISSKH_USE_FLARESOLVERR || cookies !== null) {
-    return { cookies, userAgent };
+const KISSKH_SESSION_CACHE_KEY = "kisskh:session";
+let kisskhCookiePromise: Promise<KisskhSession> | null = null;
+
+export function clearKisskhSession() {
+  cache.delete(KISSKH_SESSION_CACHE_KEY);
+}
+
+async function getKisskhSessionHeaders(url: string): Promise<KisskhSession> {
+  const cached = cache.get(KISSKH_SESSION_CACHE_KEY) as KisskhSession | null;
+  if (
+    !ENV.KISSKH_USE_FLARESOLVERR ||
+    (cached?.cookies && cached.cookies.length > 0)
+  ) {
+    return cached ?? { cookies: null, userAgent: null };
   }
   if (!kisskhCookiePromise) {
     kisskhCookiePromise = (async () => {
@@ -197,19 +232,51 @@ async function getKisskhSessionHeaders(
         }
         const nextCookies = response.solution.cookies ?? null;
         const nextUa = response.solution.userAgent ?? null;
-        if (nextCookies) {
-          cache.set("kisskh:cookies", nextCookies, TTL_MS.stream);
+        const session: KisskhSession = {
+          cookies: nextCookies,
+          userAgent: nextUa,
+        };
+        if (nextCookies && nextCookies.length > 0) {
+          cache.set(KISSKH_SESSION_CACHE_KEY, session, TTL_MS.stream);
         }
-        if (nextUa) {
-          cache.set("kisskh:userAgent", nextUa, TTL_MS.stream);
-        }
-        return { cookies: nextCookies, userAgent: nextUa };
+        return session;
       } finally {
         kisskhCookiePromise = null;
       }
     })();
   }
   return kisskhCookiePromise;
+}
+
+function parseRetryAfterMs(error: unknown): number | null {
+  if (!(error instanceof AxiosError)) return null;
+  const raw = error.response?.headers?.["retry-after"];
+  if (typeof raw !== "string") return null;
+  const seconds = Number(raw.trim());
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return seconds * 1000;
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, dateMs - Date.now());
+  }
+  return null;
+}
+
+async function abortableSleep(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return false;
+  if (ms <= 0) return true;
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 interface RetryResult<T> {
@@ -225,40 +292,55 @@ interface RetryFailure {
 async function executeWithRetry<T>(
   label: string,
   url: string,
-  fn: (signal: AbortSignal) => Promise<T>,
-  isRateLimitError: (status?: number) => boolean,
+  fn: (signal: AbortSignal, attempt: number) => Promise<T>,
+  shouldRetryStatus: (status?: number, attempt?: number) => {
+    retry: boolean;
+    isRateLimit: boolean;
+    onBeforeRetry?: () => void;
+  },
+  budgetMs: number,
+  callerSignal?: AbortSignal,
 ): Promise<RetryResult<T> | RetryFailure> {
   let attempt = 0;
   let lastError: unknown;
   let isRateLimit = false;
   const startTime = Date.now();
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), ENV.RETRY_TIMEOUT_MS);
+  const timeoutId = setTimeout(() => controller.abort(), budgetMs);
+  const combinedSignal = callerSignal
+    ? AbortSignal.any([controller.signal, callerSignal])
+    : controller.signal;
 
   try {
-    while (true) {
+    while (!combinedSignal.aborted) {
       attempt++;
       try {
-        const value = await fn(controller.signal);
+        const value = await fn(combinedSignal, attempt);
         return { ok: true, value };
       } catch (error) {
         lastError = error;
         const status =
           error instanceof AxiosError ? error.response?.status : undefined;
-        isRateLimit = isRateLimitError(status);
-        if (!isRateLimit) break;
+        const decision = shouldRetryStatus(status, attempt);
+        isRateLimit = decision.isRateLimit;
+        if (!decision.retry) break;
 
-        const delay = ENV.RETRY_DELAY_MS * attempt;
-        const retryAfter = delay + Math.random() * ENV.RETRY_JITTER_MS;
+        decision.onBeforeRetry?.();
+        const headerDelay = parseRetryAfterMs(error);
+        const backoff =
+          ENV.RETRY_DELAY_MS * attempt + Math.random() * ENV.RETRY_JITTER_MS;
+        const retryAfter =
+          headerDelay !== null ? Math.max(headerDelay, 250) : backoff;
         const elapsed = Date.now() - startTime;
-        if (elapsed + retryAfter >= ENV.RETRY_TIMEOUT_MS) {
+        if (elapsed + retryAfter >= budgetMs) {
           logger.debug(
-            `Max timeout ${ENV.RETRY_TIMEOUT_MS}ms reached | ${sanitizeUrl(url)}`,
+            `Max timeout ${budgetMs}ms reached | ${sanitizeUrl(url)}`,
           );
           break;
         }
         logger.debug(`Retry ${attempt} ${label} | ${sanitizeUrl(url)}`);
-        await new Promise((r) => setTimeout(r, retryAfter));
+        const slept = await abortableSleep(retryAfter, combinedSignal);
+        if (!slept) break;
       }
     }
   } finally {
@@ -274,11 +356,22 @@ function buildUrlCacheKey(
   params?: AxiosRequestConfig["params"],
 ): string {
   if (!params) return `${prefix}:${url}`;
-  const serialized =
-    params instanceof URLSearchParams
-      ? params.toString()
-      : new URLSearchParams(params as Record<string, string>).toString();
-  return serialized ? `${prefix}:${url}?${serialized}` : `${prefix}:${url}`;
+  let searchParams: URLSearchParams;
+  if (params instanceof URLSearchParams) {
+    searchParams = new URLSearchParams(params);
+  } else {
+    searchParams = new URLSearchParams();
+    for (const [k, v] of Object.entries(params as Record<string, unknown>)) {
+      if (v !== undefined && v !== null) {
+        searchParams.set(k, String(v));
+      }
+    }
+  }
+  searchParams.sort();
+  const serialized = searchParams.toString();
+  if (!serialized) return `${prefix}:${url}`;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${prefix}:${url}${sep}${serialized}`;
 }
 
 function logHttpFailure(
@@ -286,8 +379,6 @@ function logHttpFailure(
   url: string,
   error: unknown,
 ) {
-  const safeUrl = sanitizeUrl(url);
-  const reason = formatError(error);
   const status =
     error instanceof AxiosError ? error.response?.status : undefined;
   const code = error instanceof AxiosError ? error.code : undefined;
@@ -295,19 +386,23 @@ function logHttpFailure(
   if (method === "HEAD") {
     // 4xx on optional poster HEAD probes (e.g. missing RPDB/ERDB poster) is routine
     if (status !== undefined && status >= 400 && status < 500) {
-      logger.debug(`HEAD ${reason} | ${safeUrl}`);
+      if (logger.isDebugEnabled()) {
+        logger.debug(`HEAD ${formatError(error)} | ${sanitizeUrl(url)}`);
+      }
       return;
     }
     if (code === "ERR_CANCELED" || code === "ECONNABORTED") {
-      logger.warn(`HEAD ${reason} | ${safeUrl}`);
+      logger.warn(`HEAD ${formatError(error)} | ${sanitizeUrl(url)}`);
       return;
     }
-    logger.warn(`Fail HEAD | ${safeUrl} | ${reason}`);
+    logger.warn(`Fail HEAD | ${sanitizeUrl(url)} | ${formatError(error)}`);
     return;
   }
 
   if (status === HttpStatusCode.NotFound) {
-    logger.debug(`${method} ${reason} | ${safeUrl}`);
+    if (logger.isDebugEnabled()) {
+      logger.debug(`${method} ${formatError(error)} | ${sanitizeUrl(url)}`);
+    }
     return;
   }
   if (
@@ -315,10 +410,10 @@ function logHttpFailure(
     code === "ECONNABORTED" ||
     (status !== undefined && status >= 400 && status < 500)
   ) {
-    logger.warn(`${method} ${reason} | ${safeUrl}`);
+    logger.warn(`${method} ${formatError(error)} | ${sanitizeUrl(url)}`);
     return;
   }
-  logger.error(`Fail ${method} | ${safeUrl} | ${reason}`);
+  logger.error(`Fail ${method} | ${sanitizeUrl(url)} | ${formatError(error)}`);
 }
 
 export async function axiosGet<T>(
@@ -326,81 +421,146 @@ export async function axiosGet<T>(
   config?: AxiosRequestConfig,
   cacheMs: number = 2 * 60 * 60 * 1000,
 ): Promise<T | null> {
-  const urlKey = buildUrlCacheKey("url", url, config?.params);
-  const cacheData = cache.get(urlKey);
-  if (cacheData !== null) return cacheData;
-
   const http = getClient(url);
-  const result = await executeWithRetry(
-    "GET",
-    url,
-    async (signal) => {
-      const headers: RawAxiosRequestHeaders = { ...config?.headers };
-      if (http === kisskhClient) {
-        const { cookies, userAgent } = await getKisskhSessionHeaders(url);
-        if (cookies) {
-          headers.Cookie = cookies
-            .map((c) => `${c.name}=${c.value}`)
-            .join("; ");
+  const shouldCache = cacheClients.has(http) && cacheMs > 0;
+  const urlKey = buildUrlCacheKey("url", url, config?.params);
+  if (shouldCache) {
+    const cacheData = cache.get(urlKey);
+    if (cacheData !== null) return cacheData;
+  }
+
+  const execute = async (): Promise<T | null> => {
+    const reqTimeout = config?.timeout ?? 10000;
+    const budgetMs = Math.max(ENV.RETRY_TIMEOUT_MS, reqTimeout);
+    const callerSignal = config?.signal as AbortSignal | undefined;
+
+    const result = await executeWithRetry(
+      "GET",
+      url,
+      async (signal) => {
+        const headers: RawAxiosRequestHeaders = { ...config?.headers };
+        if (http === kisskhClient) {
+          const { cookies, userAgent } = await getKisskhSessionHeaders(url);
+          if (cookies && cookies.length > 0) {
+            headers.Cookie = cookies
+              .map((c) => `${c.name}=${c.value}`)
+              .join("; ");
+          }
+          if (userAgent) {
+            headers["User-Agent"] = userAgent;
+          }
         }
-        if (userAgent) {
-          headers["User-Agent"] = userAgent;
+        const response = await http.get(url, {
+          timeout: reqTimeout,
+          ...config,
+          headers,
+          signal,
+        });
+        return response.data as T;
+      },
+      (status, attempt) => {
+        if (status === HttpStatusCode.TooManyRequests) {
+          return { retry: true, isRateLimit: true };
         }
+        if (
+          status === HttpStatusCode.Forbidden &&
+          http === kisskhClient &&
+          ENV.KISSKH_USE_FLARESOLVERR &&
+          attempt === 1
+        ) {
+          return {
+            retry: true,
+            isRateLimit: true,
+            onBeforeRetry: clearKisskhSession,
+          };
+        }
+        if (
+          status === HttpStatusCode.Forbidden ||
+          status === HttpStatusCode.UnavailableForLegalReasons
+        ) {
+          return { retry: false, isRateLimit: true };
+        }
+        return { retry: false, isRateLimit: false };
+      },
+      budgetMs,
+      callerSignal,
+    );
+
+    if (result.ok) {
+      if (shouldCache) {
+        cache.set(urlKey, result.value, cacheMs);
       }
-      const response = await http.get(url, {
-        timeout: 10000,
-        ...config,
-        headers,
-        signal,
-      });
-      return response.data as T;
-    },
-    (status) =>
-      status === HttpStatusCode.TooManyRequests ||
-      status === HttpStatusCode.UnavailableForLegalReasons ||
-      status === HttpStatusCode.Forbidden,
-  );
-
-  if (result.ok) {
-    if (cacheClients.has(http)) {
-      cache.set(urlKey, result.value, cacheMs);
+      return result.value;
     }
-    return result.value;
-  }
 
-  if (result.isRateLimit) {
-    throw new RateLimitError(sanitizeUrl(url));
+    if (result.isRateLimit) {
+      throw new RateLimitError(sanitizeUrl(url));
+    }
+    logHttpFailure("GET", url, result.lastError);
+    return null;
+  };
+
+  if (config?.signal) {
+    return execute();
   }
-  logHttpFailure("GET", url, result.lastError);
-  return null;
+  return getSingleflight(urlKey, execute);
 }
 
 export async function axiosHead(
   url: string,
   config?: AxiosRequestConfig,
 ): Promise<boolean> {
-  const urlKey = `head:url:${url}`;
+  // Hash URL so API keys in poster URLs never enter cache keys or eviction logs
+  const urlKey = `head:url:${hashSHA256(url)}`;
   const cacheData = cache.get(urlKey);
   if (cacheData !== null) return cacheData;
 
-  const result = await executeWithRetry(
-    "HEAD",
-    url,
-    async (signal) => {
-      await defaultClient.head(url, { timeout: 10000, ...config, signal });
+  const execute = async (): Promise<boolean> => {
+    const reqTimeout = config?.timeout ?? 10000;
+    const budgetMs = Math.max(ENV.RETRY_TIMEOUT_MS, reqTimeout);
+    const callerSignal = config?.signal as AbortSignal | undefined;
+
+    const result = await executeWithRetry(
+      "HEAD",
+      url,
+      async (signal) => {
+        await defaultClient.head(url, {
+          timeout: reqTimeout,
+          ...config,
+          signal,
+        });
+        return true;
+      },
+      (status) => ({
+        retry: status === HttpStatusCode.TooManyRequests,
+        isRateLimit: status === HttpStatusCode.TooManyRequests,
+      }),
+      budgetMs,
+      callerSignal,
+    );
+
+    if (result.ok) {
+      cache.set(urlKey, true, 24 * 60 * 60 * 1000);
       return true;
-    },
-    (status) => status === HttpStatusCode.TooManyRequests,
-  );
+    }
 
-  if (result.ok) {
-    cache.set(urlKey, true, 24 * 60 * 60 * 1000);
-    return true;
+    logHttpFailure("HEAD", url, result.lastError);
+    const status =
+      result.lastError instanceof AxiosError
+        ? result.lastError.response?.status
+        : undefined;
+    const negativeTtl =
+      status === HttpStatusCode.NotFound || status === HttpStatusCode.Gone
+        ? 4 * 60 * 60 * 1000
+        : 60 * 1000;
+    cache.set(urlKey, false, negativeTtl);
+    return false;
+  };
+
+  if (config?.signal || config?.beforeRedirect) {
+    return execute();
   }
-
-  logHttpFailure("HEAD", url, result.lastError);
-  cache.set(urlKey, false, 4 * 60 * 60 * 1000);
-  return false;
+  return headSingleflight(urlKey, execute);
 }
 
 export async function axiosPost<T>(
@@ -409,27 +569,39 @@ export async function axiosPost<T>(
   config?: AxiosRequestConfig,
   cacheMs: number = 2 * 60 * 60 * 1000,
 ): Promise<T | null> {
-  const urlKey = `post:${url}:${postData ?? ""}`;
-  const cacheData = cache.get(urlKey);
-  if (cacheData !== null) return cacheData;
-
   const http = getClient(url);
+  const shouldCache = cacheClients.has(http) && cacheMs > 0;
+  const urlKey = `post:${url}:${hashSHA256(postData ?? "")}`;
+  if (shouldCache) {
+    const cacheData = cache.get(urlKey);
+    if (cacheData !== null) return cacheData;
+  }
+
+  const reqTimeout = config?.timeout ?? 10000;
+  const budgetMs = Math.max(ENV.RETRY_TIMEOUT_MS, reqTimeout);
+  const callerSignal = config?.signal as AbortSignal | undefined;
+
   const result = await executeWithRetry(
     "POST",
     url,
     async (signal) => {
       const response = await http.post(url, postData, {
-        timeout: 10000,
+        timeout: reqTimeout,
         ...config,
         signal,
       });
       return response.data as T;
     },
-    (status) => status === HttpStatusCode.TooManyRequests,
+    (status) => ({
+      retry: status === HttpStatusCode.TooManyRequests,
+      isRateLimit: status === HttpStatusCode.TooManyRequests,
+    }),
+    budgetMs,
+    callerSignal,
   );
 
   if (result.ok) {
-    if (cacheClients.has(http)) {
+    if (shouldCache) {
       cache.set(urlKey, result.value, cacheMs);
     }
     return result.value;

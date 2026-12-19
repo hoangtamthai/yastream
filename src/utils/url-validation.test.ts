@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { isSafePublicUrl } from "./url-validation.js";
+import {
+  isSafePublicUrl,
+  matchesAnyHost,
+  matchesHost,
+  matchesHosterLabel,
+} from "./url-validation.js";
 
 describe("isSafePublicUrl", () => {
   it("allows public http and https URLs", () => {
@@ -56,5 +61,37 @@ describe("isSafePublicUrl", () => {
     expect(isSafePublicUrl("http://[fe80::1]/poster.jpg")).toBe(false);
     expect(isSafePublicUrl("http://[ff02::1]/poster.jpg")).toBe(false);
     expect(isSafePublicUrl("http://[::ffff:127.0.0.1]/poster.jpg")).toBe(false);
+  });
+});
+
+describe("host matching", () => {
+  it("matches exact and subdomain hosts while blocking lookalike and single-label internal URLs", () => {
+    expect(matchesHost("https://pixeldrain.com/u/abc", "pixeldrain.com")).toBe(
+      true,
+    );
+    expect(
+      matchesHost("https://cdn.pixeldrain.com/u/abc", "pixeldrain.com"),
+    ).toBe(true);
+    expect(
+      matchesHost("https://evilpixeldrain.com/u/abc", "pixeldrain.com"),
+    ).toBe(false);
+    expect(matchesHost("http://pixeldrain:8080/u/abc", "pixeldrain")).toBe(
+      false,
+    );
+    expect(matchesHost("ftp://pixeldrain.com/u/abc", "pixeldrain.com")).toBe(
+      false,
+    );
+    expect(
+      matchesAnyHost("https://sub.ouo.io/abc", ["ouo.io", "ouo.press"]),
+    ).toBe(true);
+  });
+
+  it("matches bare hoster labels and full URLs via matchesHosterLabel", () => {
+    expect(matchesHosterLabel("pixeldrain", "pixeldrain.com")).toBe(true);
+    expect(
+      matchesHosterLabel("https://dl.pixeldrain.com/u/1", "pixeldrain.com"),
+    ).toBe(true);
+    expect(matchesHosterLabel("evilpixeldrain", "pixeldrain.com")).toBe(false);
+    expect(matchesHosterLabel("", "pixeldrain.com")).toBe(false);
   });
 });

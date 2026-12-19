@@ -10,6 +10,7 @@ import { getUrlsFromDecryptit } from "./decryptit.js";
 
 const session = "filecrypt";
 const logger = new Logger("FILECRYPT");
+const DLC_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 
 export async function getUrlsFromFilecrypt(url: string) {
   const response = await getFlareSolverr(url, session, 0);
@@ -28,7 +29,9 @@ export async function getUrlsFromFilecrypt(url: string) {
       break;
     }
   }
-  if (!dlcId) throw new FilecryptError("No dlcId found");
+  if (!dlcId || !DLC_ID_REGEX.test(dlcId)) {
+    throw new FilecryptError("No valid dlcId found");
+  }
 
   const dlc = await getDlcFromFilecryptId(dlcId);
   const urls = await getUrlsFromDecryptit(dlc);
@@ -36,13 +39,14 @@ export async function getUrlsFromFilecrypt(url: string) {
 }
 
 function extractEpisodeHosters($: cheerio.CheerioAPI): EpisodeHoster[] {
-  const files: { hoster: Hoster; size: string; ep: number }[] = [];
+  // Use Map<number, ...> instead of plain Object.groupBy so table order is preserved
+  const byEpisode = new Map<number, { hoster: Hoster; size: string }[]>();
   $("table tbody tr").each((_, file) => {
     const $file = $(file);
     if ($file.find("i").hasClass("offline")) return;
 
     const title = $file.find("td").eq(1).text();
-    const match = title.match(/(?:S\d+)?E(\d+)/i);
+    const match = title.match(/(?:S\d+E|Ep(?:isode)?\.?\s*|\bE)(\d+)/i);
     if (!match?.[1]) {
       handleError(
         new FilecryptError("No ep found"),
@@ -58,21 +62,12 @@ function extractEpisodeHosters($: cheerio.CheerioAPI): EpisodeHoster[] {
     if (!hoster) return;
 
     const size = parseSizeToGb($file.find("td").eq(2).text());
-    files.push({ hoster, size, ep });
+    const list = byEpisode.get(ep) ?? [];
+    list.push({ hoster, size });
+    byEpisode.set(ep, list);
   });
 
-  const episodeMap = Object.groupBy(files, (file) => file.ep.toString());
-  const episodes: EpisodeHoster[] = [];
-  for (const episodeFiles of Object.values(episodeMap)) {
-    if (!episodeFiles || episodeFiles.length === 0) continue;
-    const firstFile = episodeFiles[0];
-    if (!firstFile) continue;
-    episodes.push({
-      ep: firstFile.ep,
-      data: episodeFiles.map(({ hoster, size }) => ({ hoster, size })),
-    });
-  }
-  return episodes;
+  return Array.from(byEpisode.entries()).map(([ep, data]) => ({ ep, data }));
 }
 
 export function getEpisodeHosters(html: string): EpisodeHoster[] {
@@ -80,7 +75,10 @@ export function getEpisodeHosters(html: string): EpisodeHoster[] {
 }
 
 export async function getDlcFromFilecryptId(dlcId: string) {
-  const filecryptDlcUrl = `${FILECRYPT_ORIGIN}/DLC/${dlcId}.dlc`;
+  if (!DLC_ID_REGEX.test(dlcId)) {
+    throw new FilecryptError("Invalid dlcId");
+  }
+  const filecryptDlcUrl = `${FILECRYPT_ORIGIN}/DLC/${encodeURIComponent(dlcId)}.dlc`;
   const dlcContent = await axiosGet<string>(filecryptDlcUrl);
   if (!dlcContent) throw new FilecryptError("No dlcContent");
   return dlcContent;

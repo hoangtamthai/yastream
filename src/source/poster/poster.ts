@@ -78,23 +78,28 @@ export function buildPosterUrl(
     return buildCustomPosterUrl(posterUrl, param);
   }
 
+  const encodedId = encodeURIComponent(id);
+
   if (poster === "rpdb") {
     const key = ENV.RPDB_API_KEY;
     if (!key) return null;
     const baseUrl = "https://api.ratingposterdb.com";
     const typeParam = type === "movie" ? "movie-" : "series-";
     return prefix === Prefix.IMDB
-      ? `${baseUrl}/${key}/imdb/poster-default/${id}.jpg?fallback=true`
-      : `${baseUrl}/${key}/${prefix}/poster-default/${typeParam}${id}.jpg?fallback=true`;
+      ? `${baseUrl}/${encodeURIComponent(key)}/imdb/poster-default/${encodedId}.jpg?fallback=true`
+      : `${baseUrl}/${encodeURIComponent(key)}/${prefix}/poster-default/${typeParam}${encodedId}.jpg?fallback=true`;
   }
 
+  if (!Object.hasOwn(RATINGS_POSTER_CONFIG, poster)) {
+    return null;
+  }
   const cfg = RATINGS_POSTER_CONFIG[poster];
   if (!cfg || !ENV.TMDB_KEY) return null;
   const typeParam = type === "movie" ? "movie" : "tv";
   const path =
     prefix === Prefix.IMDB
-      ? `/poster/${id}.jpg`
-      : `/poster/${prefix}:${typeParam}:${id}.jpg`;
+      ? `/poster/${encodedId}.jpg`
+      : `/poster/${prefix}:${typeParam}:${encodedId}.jpg`;
   return `${cfg.baseUrl}${path}?tmdbKey=${encodeURIComponent(ENV.TMDB_KEY)}&${cfg.style}`;
 }
 

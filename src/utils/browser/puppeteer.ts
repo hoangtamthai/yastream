@@ -2,28 +2,64 @@
 /// <reference lib="dom.iterable" />
 
 import { load } from "cheerio";
-import puppeteer, { CDPSession, CookieData, Handler, Page } from "puppeteer";
+import type {
+  Browser,
+  BrowserContext,
+  CDPSession,
+  CookieData,
+  Handler,
+  Page,
+} from "puppeteer-core";
 import { OUO_HOSTS } from "../../source/web/ouo.js";
-import { matchesAnyHost } from "../../utils/url-validation.js";
-import { PIXELDRAIN_HOST } from "../constant.js";
+import { MKVDRAMA_HOST, PIXELDRAIN_HOST } from "../constant.js";
 import { ENV } from "../env.js";
 import { handleError } from "../error.js";
 import { formatError, Logger, sanitizeUrl } from "../logger.js";
+import { isSafePublicUrl, matchesAnyHost, matchesHost } from "../url-validation.js";
 
 const logger = new Logger("PUPPETEER");
 const FINAL_HOSTS = [...OUO_HOSTS, PIXELDRAIN_HOST];
 const NOT_FINAL_HOSTS = [
   "sl.buisthainan.com",
-  "mkvdrama",
-  "send",
-  "cloudflare",
-  "google",
-  "gstatic",
-  "jsdelivr",
-  "turnstile",
+  "send.cm",
+  "send.now",
+  "cloudflare.com",
+  "challenges.cloudflare.com",
+  "google.com",
+  "gstatic.com",
+  "jsdelivr.net",
 ];
 
-export async function getBrowser() {
+function isNotFinalHost(reqUrl: string): boolean {
+  try {
+    const host = new URL(reqUrl).hostname.toLowerCase();
+    if (
+      host === "send.cm" ||
+      host === "send.now" ||
+      host === "sl.buisthainan.com"
+    ) {
+      return true;
+    }
+    if (matchesHost(host, MKVDRAMA_HOST)) {
+      return true;
+    }
+    return NOT_FINAL_HOSTS.some(
+      (h) =>
+        h !== "send.cm" &&
+        h !== "send.now" &&
+        (host === h || host.endsWith(`.${h}`)),
+    );
+  } catch {
+    return true;
+  }
+}
+
+export async function getBrowser(): Promise<Browser | null> {
+  if (!ENV.PUPPETEER_WS_ENDPOINT) {
+    logger.warn("PUPPETEER_WS_ENDPOINT is not configured");
+    return null;
+  }
+  const puppeteer = (await import("puppeteer-core")).default;
   const headers: Record<string, string> = {};
   if (ENV.PUPPETEER_AUTH_HEADER) {
     headers.Authorization = ENV.PUPPETEER_AUTH_HEADER;
@@ -31,14 +67,27 @@ export async function getBrowser() {
   return await puppeteer.connect({
     browserWSEndpoint: ENV.PUPPETEER_WS_ENDPOINT,
     headers,
+    protocolTimeout: ENV.PUPPETEER_TIMEOUT_MS,
   });
 }
 
-function parseFormFields(html: string, formSelector: string): string {
+function extractFormSubmission(
+  html: string,
+  formSelector: string,
+  baseUrl: string,
+): { actionUrl: string; postData: string } {
   const $ = load(html);
   const form = $(formSelector);
-  if (!form.length) return "";
-
+  if (!form.length) {
+    return { actionUrl: baseUrl, postData: "" };
+  }
+  const rawAction = form.attr("action") || baseUrl;
+  let actionUrl = baseUrl;
+  try {
+    actionUrl = new URL(rawAction, baseUrl).toString();
+  } catch {
+    actionUrl = baseUrl;
+  }
   const params = new URLSearchParams();
   form.find("input").each((_, el) => {
     const name = $(el).attr("name");
@@ -47,7 +96,7 @@ function parseFormFields(html: string, formSelector: string): string {
       params.append(name, value);
     }
   });
-  return params.toString();
+  return { actionUrl, postData: params.toString() };
 }
 
 interface CdpRedirectOptions {
@@ -63,18 +112,28 @@ async function resolveRedirectedUrlCDP(
   options: CdpRedirectOptions,
 ): Promise<string | null> {
   const { targetUrl, cookies, userAgent, method, formSelector } = options;
+  if (!isSafePublicUrl(targetUrl)) {
+    logger.warn(`Blocked unsafe CDP target URL | ${sanitizeUrl(targetUrl)}`);
+    return null;
+  }
+
   let postData = options.postData;
   let redirectLocation: string | undefined;
 
-  const browser = await getBrowser();
+  let browser: Browser | null = null;
+  let context: BrowserContext | null = null;
   let page: Page | null = null;
   let client: CDPSession | null = null;
 
   try {
+    browser = await getBrowser();
+    if (!browser) return null;
+
+    context = await browser.createBrowserContext();
     if (cookies && cookies.length > 0) {
-      await browser.setCookie(...cookies);
+      await context.setCookie(...cookies);
     }
-    page = await browser.newPage();
+    page = await context.newPage();
     await page.setUserAgent({ userAgent: userAgent || ENV.USER_AGENT });
     client = await page.createCDPSession();
     await client.send("Network.enable");
@@ -86,18 +145,25 @@ async function resolveRedirectedUrlCDP(
         timeout: 10000,
       });
       const html = await page.content();
-      const $ = load(html);
-      navigateUrl = $(formSelector).attr("action") || targetUrl;
-      postData = parseFormFields(html, formSelector);
-      logger.trace(`form action ${navigateUrl}`);
+      const extracted = extractFormSubmission(html, formSelector, page.url());
+      navigateUrl = extracted.actionUrl;
+      postData = extracted.postData;
+      if (!isSafePublicUrl(navigateUrl)) {
+        logger.warn(
+          `Blocked unsafe form action | ${sanitizeUrl(navigateUrl)}`,
+        );
+        return null;
+      }
+      logger.trace(`form action ${sanitizeUrl(navigateUrl)}`);
     }
 
     const onRequestSent: Handler<any> = (params) => {
+      if (params.type !== "Document") return;
       const reqUrl: string = params.request?.url || "";
-      logger.trace(`reqUrl ${reqUrl}`);
+      logger.trace(`reqUrl ${sanitizeUrl(reqUrl)}`);
       if (
         reqUrl.startsWith("http") &&
-        !NOT_FINAL_HOSTS.some((host) => reqUrl.includes(host)) &&
+        !isNotFinalHost(reqUrl) &&
         !redirectLocation
       ) {
         redirectLocation = reqUrl.split("?__cf_chl")[0];
@@ -117,12 +183,18 @@ async function resolveRedirectedUrlCDP(
       page.on("request", (interceptRequest) => {
         if (!interceptedPrimary && interceptRequest.isNavigationRequest()) {
           interceptedPrimary = true;
-          interceptRequest.continue({
-            method: "POST",
-            ...(postData !== undefined ? { postData } : {}),
-          });
+          void interceptRequest
+            .continue({
+              method: "POST",
+              headers: {
+                ...interceptRequest.headers(),
+                "Content-Type": "application/x-www-form-urlencoded",
+              },
+              ...(postData !== undefined ? { postData } : {}),
+            })
+            .catch(() => {});
         } else {
-          interceptRequest.continue();
+          void interceptRequest.continue().catch(() => {});
         }
       });
     }
@@ -133,15 +205,23 @@ async function resolveRedirectedUrlCDP(
         waitUntil: method === "POST" ? "domcontentloaded" : "load",
         timeout: method === "POST" ? 10000 : ENV.PUPPETEER_TIMEOUT_MS,
       });
-      await new Promise((r) => setTimeout(r, 500));
+      if (!redirectLocation) {
+        await new Promise((r) => setTimeout(r, 300));
+      }
     } catch (error) {
-      handleError(error, logger, `Fail ${method} CDP request ${targetUrl}`);
+      handleError(
+        error,
+        logger,
+        `Fail ${method} CDP request ${sanitizeUrl(targetUrl)}`,
+      );
     } finally {
       client.off("Network.requestWillBeSent", onRequestSent);
     }
 
     if (redirectLocation) {
-      logger.log(`redirected (CDP): ${targetUrl} → ${redirectLocation}`);
+      logger.log(
+        `redirected (CDP): ${sanitizeUrl(targetUrl)} → ${sanitizeUrl(redirectLocation)}`,
+      );
       return redirectLocation;
     }
     return null;
@@ -153,7 +233,8 @@ async function resolveRedirectedUrlCDP(
   } finally {
     if (client) await client.detach().catch(() => {});
     if (page) await page.close().catch(() => {});
-    await browser.disconnect().catch(() => {});
+    if (context) await context.close().catch(() => {});
+    if (browser) await browser.disconnect().catch(() => {});
   }
 }
 

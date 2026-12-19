@@ -20,12 +20,21 @@ const SENSITIVE_QUERY_KEYS = new Set([
   "key",
   "password",
   "pass",
+  "auth",
+  "secret",
+  "authorization",
+  "access_token",
+  "sig",
 ]);
 
-/**
- * Redact API keys, passwords, and long tokens from URLs before logging.
- */
-export function sanitizeUrl(rawUrl: string): string {
+const SENSITIVE_FALLBACK_QUERY_RE =
+  /([?&](?:tmdbkey|api_password|apikey|api_key|token|kkey|key|password|pass|auth|secret|authorization|access_token|sig)=)([^&#\s]+)/gi;
+const SENSITIVE_FALLBACK_CRED_RE = /(https?:\/\/)([^:@/\s]+(?::[^@/\s]+)?@)/gi;
+
+// Valid PostgreSQL SQLSTATE codes (exclude POSIX codes like EPIPE/EPERM/EBADF)
+const PG_SQLSTATE_REGEX = /^(?:[0-9]{2}|F0|HV|P0|XX)[0-9A-Z]{3}$/;
+
+function sanitizeParsedHttpUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.username || parsed.password) {
@@ -44,14 +53,36 @@ export function sanitizeUrl(rawUrl: string): string {
       }
     }
     for (const key of Array.from(parsed.searchParams.keys())) {
-      if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+      const lowerKey = key.toLowerCase();
+      if (SENSITIVE_QUERY_KEYS.has(lowerKey)) {
         parsed.searchParams.set(key, "[REDACTED]");
+      } else if (lowerKey === "d") {
+        const nested = parsed.searchParams.get(key);
+        if (nested && /^https?:\/\//i.test(nested)) {
+          parsed.searchParams.set(key, sanitizeParsedHttpUrl(nested));
+        }
       }
     }
     return parsed.toString();
   } catch {
-    return rawUrl;
+    return rawUrl
+      .replace(SENSITIVE_FALLBACK_CRED_RE, "$1[REDACTED]@")
+      .replace(SENSITIVE_FALLBACK_QUERY_RE, "$1[REDACTED]");
   }
+}
+
+/**
+ * Redact API keys, passwords, and long tokens from URLs (including cache-key
+ * prefixed URLs like `head:url:https://...`) before logging.
+ */
+export function sanitizeUrl(rawUrl: string): string {
+  const httpIdx = rawUrl.search(/https?:\/\//i);
+  if (httpIdx > 0) {
+    const prefix = rawUrl.slice(0, httpIdx);
+    const urlPart = rawUrl.slice(httpIdx);
+    return `${prefix}${sanitizeParsedHttpUrl(urlPart)}`;
+  }
+  return sanitizeParsedHttpUrl(rawUrl);
 }
 
 interface PgLikeError {
@@ -63,11 +94,24 @@ interface PgLikeError {
 
 export function extractPgCause(error: unknown): PgLikeError | null {
   let current: unknown = error;
-  for (let depth = 0; depth < 5 && current && typeof current === "object"; depth++) {
+  for (
+    let depth = 0;
+    depth < 5 && current && typeof current === "object";
+    depth++
+  ) {
     const err = current as Record<string, unknown>;
-    if (typeof err["code"] === "string" && /^[0-9A-Z]{5}$/.test(err["code"])) {
-      const pgErr: PgLikeError = { code: err["code"] };
-      if (typeof err["constraint"] === "string") pgErr.constraint = err["constraint"];
+    const rawCode =
+      typeof err["code"] === "string" && PG_SQLSTATE_REGEX.test(err["code"])
+        ? err["code"]
+        : typeof err["errno"] === "string" &&
+            PG_SQLSTATE_REGEX.test(err["errno"])
+          ? err["errno"]
+          : undefined;
+    if (rawCode) {
+      const pgErr: PgLikeError = { code: rawCode };
+      if (typeof err["constraint"] === "string") {
+        pgErr.constraint = err["constraint"];
+      }
       if (typeof err["detail"] === "string") pgErr.detail = err["detail"];
       if (typeof err["message"] === "string") pgErr.message = err["message"];
       return pgErr;
@@ -114,9 +158,12 @@ export function formatError(error: unknown): string {
       return `timeout (${ENV.RETRY_TIMEOUT_MS}ms)`;
     }
     if (code === "ECONNABORTED") {
-      return typeof err["message"] === "string" ? err["message"] : "request timeout";
+      return typeof err["message"] === "string"
+        ? err["message"]
+        : "request timeout";
     }
-    const msg = typeof err["message"] === "string" ? err["message"] : "network error";
+    const msg =
+      typeof err["message"] === "string" ? err["message"] : "network error";
     return code ? `${code}: ${msg}` : msg;
   }
 
@@ -164,8 +211,16 @@ export class Logger {
     return LOG_LEVEL_PRIORITY[level] >= this.currentPriority;
   }
 
+  isTraceEnabled(): boolean {
+    return this.shouldLog("TRACE");
+  }
+
+  isDebugEnabled(): boolean {
+    return this.shouldLog("DEBUG");
+  }
+
   trace(message: string) {
-    if (this.shouldLog("TRACE")) console.trace(`[${this.name}][T] ${message}`);
+    if (this.shouldLog("TRACE")) console.debug(`[${this.name}][T] ${message}`);
   }
 
   debug(message: string) {

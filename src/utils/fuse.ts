@@ -20,6 +20,20 @@ export interface Search {
   title: string;
 }
 
+const FUSE_OPTIONS: IFuseOptions<SearchItem<any>> = {
+  keys: ["normalizedTitle"],
+  includeScore: true,
+  threshold: 0.2, // 0 is perfect match, 1 is all
+  isCaseSensitive: false,
+  location: 0,
+  ignoreLocation: false,
+  ignoreFieldNorm: true,
+  includeMatches: false,
+  distance: 100,
+  shouldSort: true,
+  findAllMatches: false,
+};
+
 /**
  * Loop through all search terms and find the best fit
  */
@@ -30,63 +44,87 @@ export function matchTitle<T extends Search>(
   season?: number,
   altTitle?: string,
 ): T[] {
-  const options: IFuseOptions<SearchItem<T>> = {
-    keys: ["normalizedTitle"],
-    includeScore: true,
-    threshold: 0.2, // 0 is perfect match, 1 is all
-    isCaseSensitive: false,
-    location: 0,
-    ignoreLocation: false,
-    ignoreFieldNorm: true,
-    includeMatches: false,
-    distance: 100,
-    shouldSort: true,
-    findAllMatches: false,
-  };
+  if (results.length === 0) {
+    throw new FuseError(
+      `FUSE filtered all results | ${title} ${year} Season ${season}`,
+    );
+  }
 
   const searchList: SearchItem<T>[] = results.map((originalItem) => ({
     original: originalItem,
     normalizedTitle: normalize(originalItem.title),
   }));
-  const fuse = new Fuse(searchList, options);
 
   const searchTitles = createSearchList(title, season, year);
-  if (altTitle) searchTitles.push(...createSearchList(altTitle, season, year));
-
-  let best: BestMatch<T> | null = null;
-
-  for (const query of searchTitles) {
-    const normalizedQuery = normalize(query);
-    const searchResults = fuse.search(normalizedQuery);
-    if (searchResults.length === 0) continue;
-    const candidate = searchResults[0]!;
-    if (!best || (candidate.score ?? 1) <= (best.fuseResult.score ?? 1)) {
-      best = { fuseResult: candidate, queryUsed: normalizedQuery };
-    }
+  if (altTitle) {
+    searchTitles.push(...createSearchList(altTitle, season, year));
   }
-
-  if (!best) {
+  const normalizedQueries = Array.from(
+    new Set(searchTitles.map((q) => normalize(q)).filter(Boolean)),
+  );
+  if (normalizedQueries.length === 0) {
     throw new FuseError(
       `FUSE filtered all results | ${title} ${year} Season ${season}`,
     );
   }
-  const candidateTitle = best.fuseResult.item.normalizedTitle;
-  const tokenScore = token_sort_ratio(best.queryUsed, candidateTitle);
-  if (tokenScore < ENV.MIN_MATCHING_SCORE) {
-    throw new MatchingError(
-      `Token-set score too low (${tokenScore}) | "${best.queryUsed}" -> "${candidateTitle}"`,
+
+  // Fast-path exact normalized match before building Fuse index
+  for (const query of normalizedQueries) {
+    const exact = searchList.find((item) => item.normalizedTitle === query);
+    if (exact) {
+      logger.debug(`Match (exact) | ${exact.original.title}`);
+      return [exact.original];
+    }
+  }
+
+  const fuse = new Fuse(searchList, FUSE_OPTIONS as IFuseOptions<SearchItem<T>>);
+  const candidates: BestMatch<T>[] = [];
+
+  for (const normalizedQuery of normalizedQueries) {
+    const searchResults = fuse.search(normalizedQuery);
+    for (const candidate of searchResults.slice(0, 5)) {
+      candidates.push({ fuseResult: candidate, queryUsed: normalizedQuery });
+    }
+  }
+
+  if (candidates.length === 0) {
+    throw new FuseError(
+      `FUSE filtered all results | ${title} ${year} Season ${season}`,
     );
   }
-  logger.debug(
-    `Match | ${best.fuseResult.item.original.title}, Fuse ${best.fuseResult.score?.toFixed(3)}, Fuzz ${tokenScore}`,
+
+  candidates.sort(
+    (a, b) => (a.fuseResult.score ?? 1) - (b.fuseResult.score ?? 1),
   );
 
-  return [best.fuseResult.item.original];
+  let bestRejected: { queryUsed: string; candidateTitle: string; tokenScore: number } | null = null;
+  for (const candidate of candidates) {
+    const candidateTitle = candidate.fuseResult.item.normalizedTitle;
+    const tokenScore = token_sort_ratio(candidate.queryUsed, candidateTitle);
+    if (tokenScore >= ENV.MIN_MATCHING_SCORE) {
+      logger.debug(
+        `Match | ${candidate.fuseResult.item.original.title}, Fuse ${candidate.fuseResult.score?.toFixed(3)}, Fuzz ${tokenScore}`,
+      );
+      return [candidate.fuseResult.item.original];
+    }
+    if (!bestRejected || tokenScore > bestRejected.tokenScore) {
+      bestRejected = {
+        queryUsed: candidate.queryUsed,
+        candidateTitle,
+        tokenScore,
+      };
+    }
+  }
+
+  throw new MatchingError(
+    `Token-set score too low (${bestRejected?.tokenScore ?? 0}) | "${bestRejected?.queryUsed ?? ""}" -> "${bestRejected?.candidateTitle ?? ""}"`,
+  );
 }
 
 function createSearchList(rawTitle: string, season?: number, year?: number) {
   const extractedTitle = extractTitle(rawTitle);
-  const title = extractedTitle.title;
+  const title = extractedTitle.title.trim();
+  if (!title) return [];
   const searchTitles = [title];
   if (season) {
     searchTitles.push(

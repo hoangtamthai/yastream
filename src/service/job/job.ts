@@ -1,9 +1,10 @@
 import { CronJob } from "cron";
 import {
+  claimNextJob,
   countJob,
-  getFirstJob,
   getJobById,
   insertJobs,
+  recoverStaleRunningJobs,
   upsertJobs,
 } from "../../db/query/job.js";
 import { extractCount } from "../../db/query/helpers.js";
@@ -29,9 +30,18 @@ export interface MkvdramaJobRunner {
 
 let mkvdramaRunner: MkvdramaJobRunner | undefined;
 let activeCronJob: CronJob | null = null;
+let activeJobPromise: Promise<void> | null = null;
+let isStopping = false;
 
 export function registerMkvdramaJobRunner(runner: MkvdramaJobRunner) {
   mkvdramaRunner = runner;
+}
+
+export async function initJobs(runner: MkvdramaJobRunner) {
+  registerMkvdramaJobRunner(runner);
+  if (!ENV.JOB_ENABLED) return;
+  await recoverStaleRunningJobs();
+  startCronJob();
 }
 
 const logger = new Logger("JOB");
@@ -49,14 +59,23 @@ export async function addJobs(jobs: EJobInsert[]) {
 
 export function startCronJob() {
   if (!ENV.JOB_ENABLED || activeCronJob) return;
+  isStopping = false;
   const CRON = ENV.JOB_CRON;
   logger.log(`Starting cron job ${CRON}`);
   activeCronJob = new CronJob(
     CRON,
     () => {
-      runCronJob().catch((err) => {
-        handleError(err, logger, "Cron job tick failed");
-      });
+      if (isStopping || activeJobPromise) return;
+      const runPromise = runCronJob()
+        .catch((err) => {
+          handleError(err, logger, "Cron job tick failed");
+        })
+        .finally(() => {
+          if (activeJobPromise === runPromise) {
+            activeJobPromise = null;
+          }
+        });
+      activeJobPromise = runPromise;
     },
     null,
     false,
@@ -66,12 +85,20 @@ export function startCronJob() {
 }
 
 export function stopCronJob() {
+  isStopping = true;
   if (!activeCronJob) return;
   activeCronJob.stop();
   activeCronJob = null;
 }
 
-const jobMap = new Map<string, EJob>();
+export async function drainJobs(timeoutMs = 10000): Promise<void> {
+  stopCronJob();
+  if (!activeJobPromise) return;
+  await Promise.race([
+    activeJobPromise,
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
 
 function appendJobError(rawData: string, message: string): string {
   try {
@@ -102,9 +129,8 @@ async function executeJob(job: EJob): Promise<void> {
 }
 
 async function runCronJob() {
-  const job = await getFirstJob();
-  if (!job || jobMap.has(job.id)) return;
-  jobMap.set(job.id, job);
+  const job = await claimNextJob();
+  if (!job) return;
 
   const start = Date.now();
   try {
@@ -114,12 +140,15 @@ async function runCronJob() {
   } catch (error: unknown) {
     const err = handleError(error, logger, `Failed to run ${job.id}`);
     const updatedData = appendJobError(job.data, err.message);
-    await upsertJobs([
-      { ...job, data: updatedData, status: JOB_STATUS.FAILED },
-    ]);
+    try {
+      await upsertJobs([
+        { ...job, data: updatedData, status: JOB_STATUS.FAILED },
+      ]);
+    } catch (persistErr) {
+      handleError(persistErr, logger, `Failed to persist failure for ${job.id}`);
+    }
     await ntfy("yastream job failed", `${job.id}`, "low");
   } finally {
-    jobMap.delete(job.id);
     logger.log(`${job.id} took ${Date.now() - start}ms`);
   }
 }

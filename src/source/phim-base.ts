@@ -3,7 +3,6 @@ import {
   ContentType,
   MetaDetail,
   MetaPreview,
-  Stream,
 } from "@stremio-addon/sdk";
 import { Prefix, UserConfig } from "../lib/manifest.js";
 import { axiosGet } from "../utils/axios.js";
@@ -26,6 +25,7 @@ export interface PhimEpisodeItem {
 }
 
 export interface PhimServer {
+  server_name?: string;
   server_data: PhimEpisodeItem[];
 }
 
@@ -34,6 +34,8 @@ interface PhimSearchResponse {
     items?: PhimMovie[];
   };
 }
+
+const EPISODE_TOKEN_REGEX = /(?:tập|ep|episode)\s*0*(\d+)/i;
 
 /**
  * Shared base class for Vietnamese PhimAPI-compatible stream-only providers (KKPhim).
@@ -73,9 +75,6 @@ export abstract class PhimBaseProvider extends BaseProvider {
     season?: number,
   ): Promise<string | null> {
     const params = new URLSearchParams({ keyword: title });
-    if (year && Number.isFinite(year)) {
-      params.set("year", year.toString());
-    }
     const searchUrl = `${this.baseUrl}/v1/api/tim-kiem?${params.toString()}`;
     this.logger.log(`GET search | ${searchUrl}`);
     const data = await axiosGet<PhimSearchResponse>(searchUrl);
@@ -95,7 +94,7 @@ export abstract class PhimBaseProvider extends BaseProvider {
   }
 
   /**
-   * Match an episode item by exact episode number (avoids "1" matching "10", "11", "21").
+   * Match an episode item by exact episode number (avoids "1" matching "10", "11", "21" or season digits).
    */
   protected findEpisodeItem(
     server: PhimServer | undefined,
@@ -108,8 +107,16 @@ export abstract class PhimBaseProvider extends BaseProvider {
 
     const target = episode ?? 1;
     const exactMatch = items.find((item) => {
-      const nums = item.name.match(/\d+/g);
-      return nums ? nums.some((n) => parseInt(n, 10) === target) : false;
+      const name = item?.name ?? "";
+      const tokenMatch = EPISODE_TOKEN_REGEX.exec(name);
+      if (tokenMatch?.[1]) {
+        return parseInt(tokenMatch[1], 10) === target;
+      }
+      const pureNumber = /^\s*0*(\d+)\s*$/.exec(name);
+      if (pureNumber?.[1]) {
+        return parseInt(pureNumber[1], 10) === target;
+      }
+      return false;
     });
     return exactMatch ?? items[target - 1];
   }

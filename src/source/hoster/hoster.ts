@@ -11,7 +11,12 @@ import {
 import { cleanUrl } from "../../utils/format.js";
 import { Quality, toResolution } from "../../utils/info.js";
 import { Logger } from "../../utils/logger.js";
-import { matchesAnyHost, matchesHost } from "../../utils/url-validation.js";
+import {
+  isSafePublicUrl,
+  matchesAnyHost,
+  matchesHost,
+  matchesHosterLabel,
+} from "../../utils/url-validation.js";
 import { getTorboxStreamUrl } from "../debrid/torbox.js";
 import { Provider } from "../provider.js";
 import { getPixeldrainDownloadUrl } from "./pixeldrain.js";
@@ -26,7 +31,7 @@ export interface EpisodeHoster {
 }
 
 const logger = new Logger("HOSTER");
-export const enum Hoster {
+export enum Hoster {
   PIXELDRAIN = "pixeldrain",
   GOFILE = "gofile",
   SEND = "send",
@@ -49,6 +54,15 @@ export function getHosterFromUrl(url: string): Hoster | null {
     default:
       return null;
   }
+}
+
+export function getHosterFromLabel(label: string): Hoster | null {
+  if (matchesHosterLabel(label, PIXELDRAIN_HOST)) return Hoster.PIXELDRAIN;
+  if (matchesHosterLabel(label, GOFILE_HOST)) return Hoster.GOFILE;
+  if (matchesHosterLabel(label, MEGA_HOST)) return Hoster.MEGA;
+  if (matchesHosterLabel(label, VIKING_HOST)) return Hoster.VIKING;
+  if (SEND_HOSTS.some((h) => matchesHosterLabel(label, h))) return Hoster.SEND;
+  return null;
 }
 
 function groupUrlsByHoster(urls: string[]): Record<Hoster, string[]> {
@@ -81,14 +95,24 @@ export function hosterToStream(
   season: string,
 ): StreamInsert[] {
   const grouped = groupUrlsByHoster(urls.flat());
+  const cursors: Record<Hoster, number> = {
+    [Hoster.PIXELDRAIN]: 0,
+    [Hoster.GOFILE]: 0,
+    [Hoster.SEND]: 0,
+    [Hoster.MEGA]: 0,
+    [Hoster.VIKING]: 0,
+  };
   const streamResolution = toResolution(quality);
   const resolution = `${streamResolution.width}x${streamResolution.height}`;
   const streamRows: StreamInsert[] = [];
 
   for (const episode of episodes) {
     for (const hosterData of episode.data) {
-      const url = grouped[hosterData.hoster].shift();
+      const list = grouped[hosterData.hoster];
+      const idx = cursors[hosterData.hoster];
+      const url = list[idx];
       if (!url) continue;
+      cursors[hosterData.hoster] = idx + 1;
       streamRows.push({
         id: uuidv7(),
         providerContentId,
@@ -124,7 +148,7 @@ export async function getHosterDownloadUrl(url: string, config: UserConfig) {
     case Hoster.VIKING:
       return "";
     default:
-      return url;
+      return isSafePublicUrl(url) ? url : "";
   }
 }
 

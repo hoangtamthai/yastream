@@ -1,7 +1,7 @@
 import { AxiosError, AxiosHeaders } from "axios";
 import { describe, expect, it, vi } from "vitest";
 import { FuseError, handleError } from "./error.js";
-import { formatError, Logger, sanitizeUrl } from "./logger.js";
+import { extractPgCause, formatError, Logger, sanitizeUrl } from "./logger.js";
 
 describe("sanitizeUrl", () => {
   it("redacts sensitive query parameters and RPDB API keys", () => {
@@ -110,5 +110,32 @@ describe("formatError & handleError", () => {
     });
     const fetchErr = new TypeError("fetch failed", { cause });
     expect(formatError(fetchErr)).toContain("ECONNREFUSED");
+  });
+
+  it("redacts nested d= URLs and cache-key prefixed URLs in sanitizeUrl", () => {
+    const nested =
+      "https://proxy.example.com/proxy?api_password=topsecret&d=https%3A%2F%2Fapi.ratingposterdb.com%2Frpdbkey123%2Fimdb%2Fposter.jpg%3Ftoken%3Dabc";
+    const redactedNested = sanitizeUrl(nested);
+    expect(redactedNested).not.toContain("topsecret");
+    expect(redactedNested).not.toContain("rpdbkey123");
+    expect(redactedNested).not.toContain("abc");
+
+    const prefixed = sanitizeUrl(
+      "head:url:https://cdn.example.com/video.mp4?token=secret999&v=1",
+    );
+    expect(prefixed.startsWith("head:url:https://cdn.example.com")).toBe(true);
+    expect(prefixed).not.toContain("secret999");
+  });
+
+  it("extracts PostgreSQL SQLSTATE from code or errno without confusing Node codes", () => {
+    expect(extractPgCause({ code: "23505", detail: "dup" })).toEqual({
+      code: "23505",
+      detail: "dup",
+    });
+    expect(extractPgCause({ errno: "42P01", message: "missing" })).toEqual({
+      code: "42P01",
+      message: "missing",
+    });
+    expect(extractPgCause({ code: "ECONNREFUSED" })).toBeNull();
   });
 });

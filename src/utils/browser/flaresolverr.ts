@@ -1,6 +1,6 @@
-import axios, { AxiosInstance } from "axios";
-import { CookiePriority, CookieSameSite } from "puppeteer";
 import { cache, TTL_MS } from "../cache.js";
+import { createSemaphore, createSingleflight } from "../concurrency.js";
+import { hashSHA256 } from "../crypto.js";
 import { ENV } from "../env.js";
 import { FlareSolverrError } from "../error.js";
 import { formatError, Logger, sanitizeUrl } from "../logger.js";
@@ -10,6 +10,9 @@ export type CMD =
   | "request.post"
   | "sessions.create"
   | "sessions.destroy";
+
+export type CookieSameSite = "Strict" | "Lax" | "None";
+export type CookiePriority = "Low" | "Medium" | "High";
 
 export interface FlareSolverrResponse {
   status: "ok" | "error";
@@ -48,9 +51,20 @@ export interface RequestPayload {
 }
 
 const logger = new Logger("FLARESOLVERR");
-let client: AxiosInstance | null = null;
 const MAX_TIMEOUT = ENV.FLARESOLVERR_MAX_TIMEOUT;
 const WAIT_IN_SECONDS = ENV.FLARESOLVERR_WAIT_IN_SECONDS;
+const sessionSemaphores = new Map<string, ReturnType<typeof createSemaphore>>();
+const flareSingleflight = createSingleflight();
+
+function getSessionSemaphore(session?: string) {
+  const key = session || "__default__";
+  let sem = sessionSemaphores.get(key);
+  if (!sem) {
+    sem = createSemaphore(1);
+    sessionSemaphores.set(key, sem);
+  }
+  return sem;
+}
 
 async function requestFlareSolverr(
   cmd: "request.get" | "request.post",
@@ -59,33 +73,43 @@ async function requestFlareSolverr(
   waitInSeconds: number,
   postData?: string,
 ): Promise<FlareSolverrResponse | null> {
-  try {
-    const cacheKey = `flaresolverr:${cmd}:${session}:${url}:${postData ?? ""}`;
-    const cached = cache.get(cacheKey);
-    if (cached) return cached;
+  const cacheKey = `flaresolverr:${cmd}:${session}:${url}:${hashSHA256(postData ?? "")}`;
+  const cached = cache.get(cacheKey) as FlareSolverrResponse | null;
+  if (cached) return cached;
 
-    const payload: RequestPayload = {
-      cmd,
-      url,
-      session,
-      maxTimeout: MAX_TIMEOUT,
-      waitInSeconds,
-      disableMedia: true,
-    };
-    if (postData !== undefined) {
-      payload.postData = postData;
+  const exec = async () => {
+    try {
+      const payload: RequestPayload = {
+        cmd,
+        url,
+        session,
+        maxTimeout: MAX_TIMEOUT,
+        waitInSeconds,
+        disableMedia: true,
+      };
+      if (postData !== undefined) {
+        payload.postData = postData;
+      }
+      const result = await sendFlareSolverr(payload);
+      const status = result.solution?.status ?? 0;
+      if (!result.solution?.response || status < 200 || status >= 300) {
+        return null;
+      }
+
+      cache.set(cacheKey, result, TTL_MS.stream);
+      return result;
+    } catch (error) {
+      logger.error(
+        `FlareSolverr request failed | ${sanitizeUrl(url)} | ${formatError(error)}`,
+      );
+      return null;
     }
-    const result = await sendFlareSolverr(payload);
-    if (!result.solution?.response) return null;
+  };
 
-    cache.set(cacheKey, result, TTL_MS.stream);
-    return result;
-  } catch (error) {
-    logger.error(
-      `FlareSolverr request failed | ${sanitizeUrl(url)} | ${formatError(error)}`,
-    );
-    return null;
+  if (cmd === "request.get") {
+    return flareSingleflight(cacheKey, exec);
   }
+  return exec();
 }
 
 export function getFlareSolverr(
@@ -114,30 +138,33 @@ export function postFlareSolverr(
 export async function sendFlareSolverr(
   payload: RequestPayload,
 ): Promise<FlareSolverrResponse> {
-  const c = getClient();
-  if (!c) throw new FlareSolverrError("FlareSolverr not available");
-
-  const res = await c.post<FlareSolverrResponse>("", payload);
-  if (res.data.status !== "ok") {
-    throw new FlareSolverrError(`Request failed: ${res.data.message}`);
+  if (!ENV.FLARESOLVERR_URL) {
+    throw new FlareSolverrError("FlareSolverr not available");
   }
-  return res.data;
-}
 
-function getClient(): AxiosInstance | null {
-  if (!ENV.FLARESOLVERR_URL) return null;
-  if (!client) {
+  const sem = getSessionSemaphore(payload.session);
+  return sem(async () => {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
     };
     if (ENV.FLARESOLVERR_AUTH_HEADER) {
       headers.Authorization = ENV.FLARESOLVERR_AUTH_HEADER;
     }
-    client = axios.create({
-      baseURL: ENV.FLARESOLVERR_URL,
+    const timeoutMs = (payload.maxTimeout ?? MAX_TIMEOUT) + 15000;
+    const res = await fetch(ENV.FLARESOLVERR_URL, {
+      method: "POST",
       headers,
-      timeout: MAX_TIMEOUT,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
     });
-  }
-  return client;
+    if (!res.ok) {
+      await res.body?.cancel();
+      throw new FlareSolverrError(`HTTP ${res.status} from FlareSolverr`);
+    }
+    const data = (await res.json()) as FlareSolverrResponse;
+    if (data.status !== "ok") {
+      throw new FlareSolverrError(`Request failed: ${data.message}`);
+    }
+    return data;
+  });
 }

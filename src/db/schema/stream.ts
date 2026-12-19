@@ -8,7 +8,7 @@ export const stream = pgTable(
     id: text("id").primaryKey(),
     providerContentId: text("provider_content_id")
       .notNull()
-      .references(() => providerContent.id),
+      .references(() => providerContent.id, { onDelete: "cascade" }),
     provider: text("provider").notNull(),
     externalId: text("external_id"),
     season: text("season").notNull(),
@@ -25,7 +25,6 @@ export const stream = pgTable(
   (table) => [
     unique("uq_stream_url").on(table.url),
     unique("uq_stream_hash").on(table.hash),
-    index("idx_stream_provider_id").on(table.providerContentId),
     index("idx_stream_provider_season_episode").on(
       table.providerContentId,
       table.season,

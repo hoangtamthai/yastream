@@ -6,7 +6,12 @@ export const SEND_HOSTS = ["send.cm", "send.now"];
 const SEND_ORIGIN = `https://${SEND_HOSTS[0]}`;
 
 export async function getSendDownloadUrl(url: string, config: UserConfig) {
-  const id = new URL(url).pathname.replace(/\/+$/, "").split("/").pop();
+  let id: string | undefined;
+  try {
+    id = new URL(url).pathname.replace(/\/+$/, "").split("/").pop();
+  } catch {
+    return "";
+  }
   if (!id) return "";
   const postData = new URLSearchParams({
     op: "download2",

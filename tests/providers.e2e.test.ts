@@ -572,9 +572,7 @@ function setupUpstreamFixtures() {
 let ipCounter = 1;
 async function stremioJson<T = any>(path: string, ip?: string) {
   const clientIp = ip ?? `10.99.0.${++ipCounter}`;
-  const res = await stremio.request(path, {
-    headers: { "x-forwarded-for": clientIp },
-  });
+  const res = await stremio.request(path, undefined, { remoteIp: clientIp });
   const body = (await res.json()) as T;
   return { status: res.status, headers: res.headers, body };
 }
@@ -752,15 +750,39 @@ describe("Stremio Addon E2E — All Providers", () => {
       // SSRF protection on /subtitle/*
       const ssrfLocal = await stremio.request(
         "/subtitle/http://127.0.0.1:8080/internal.srt",
-        { headers: { "x-forwarded-for": "10.99.9.1" } },
+        undefined,
+        { remoteIp: "10.99.9.1" },
       );
       expect(ssrfLocal.status).toBe(400);
 
       const ssrfMeta = await stremio.request(
         "/subtitle/http://169.254.169.254/latest/meta-data/",
-        { headers: { "x-forwarded-for": "10.99.9.2" } },
+        undefined,
+        { remoteIp: "10.99.9.2" },
       );
       expect(ssrfMeta.status).toBe(400);
+
+      const ssrfIpv6Loopback = await stremio.request(
+        "/subtitle/http://[::1]:55995/metrics",
+        undefined,
+        { remoteIp: "10.99.9.3" },
+      );
+      expect(ssrfIpv6Loopback.status).toBe(400);
+
+      const ssrfIpv6Mapped = await stremio.request(
+        "/subtitle/http://[::ffff:127.0.0.1]/secret",
+        undefined,
+        { remoteIp: "10.99.9.4" },
+      );
+      expect(ssrfIpv6Mapped.status).toBe(400);
+
+      const encryptedSubRes = await stremio.request(
+        `/subtitle/${encodeURIComponent("https://sub.kisskh.example/90011-vi.txt?v=1&token=abc")}`,
+        undefined,
+        { remoteIp: "10.99.9.5" },
+      );
+      expect(encryptedSubRes.status).toBe(200);
+      expect(await encryptedSubRes.text()).toContain("Hello");
     });
   });
 
@@ -1074,16 +1096,45 @@ describe("Stremio Addon E2E — All Providers", () => {
         info: false,
       });
 
-      // KissKH catalog is not in config.catalog -> 404 or empty metas
+      // KissKH catalog is not in config.catalog -> 404 or empty metas (never leaked from warm cache)
+      const warmKisskh = makeEncodedConfig({
+        catalog: [Provider.KISSKH],
+        stream: [Provider.KISSKH],
+        info: false,
+      });
+      const warmed = await stremioJson(
+        `/${warmKisskh}/catalog/series/kisskh.series.Korean.json`,
+      );
+      expect(warmed.status).toBe(200);
+      expect(warmed.body.metas.length).toBeGreaterThan(0);
+
+      const warmedMeta = await stremioJson(
+        `/${warmKisskh}/meta/series/kisskh:9001.json`,
+      );
+      expect(warmedMeta.status).toBe(200);
+
       const res = await stremio.request(
         `/${enc}/catalog/series/kisskh.series.Korean.json`,
-        { headers: { "x-forwarded-for": "10.99.8.1" } },
+        undefined,
+        { remoteIp: "10.99.8.1" },
       );
       if (res.status === 200) {
         const body = await res.json();
         expect(body.metas).toEqual([]);
       } else {
         expect(res.status).toBe(404);
+      }
+
+      const disabledMetaRes = await stremio.request(
+        `/${enc}/meta/series/kisskh:9001.json`,
+        undefined,
+        { remoteIp: "10.99.8.2" },
+      );
+      if (disabledMetaRes.status === 200) {
+        const body = await disabledMetaRes.json();
+        expect(body.meta.name).toContain("Error getting meta");
+      } else {
+        expect(disabledMetaRes.status).toBe(404);
       }
     });
   });

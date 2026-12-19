@@ -1,7 +1,7 @@
-import { serveStatic } from "@hono/node-server/serve-static";
-import fs from "fs";
+import fs from "node:fs";
+import path from "node:path";
+import { serveStatic } from "@hono/bun";
 import { Hono } from "hono";
-import path from "path";
 import pkg from "../../../package.json" with { type: "json" };
 import { defaultConfig } from "../../lib/manifest.js";
 import { ENV } from "../../utils/env.js";
@@ -10,6 +10,17 @@ const publicRouter = new Hono();
 const rootDir = process.cwd();
 const publicDir = path.join(rootDir, "public");
 const CACHE_CONTROL = "max-age=3600, public";
+
+function sanitizeInlineScriptValue(val: string): string {
+  return val.replace(/["'<>\\\r\n]/g, "");
+}
+
+function escapeJsonForHtml(json: string): string {
+  return json
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
 
 function mdToHtml(md: string) {
   return md
@@ -30,14 +41,17 @@ function loadLandingPage(): string | null {
     ? fs.readFileSync(changelogPath, "utf-8")
     : "";
   const changelogHtml = mdToHtml(changelog);
-  const defaultConfigJson = JSON.stringify(defaultConfig);
+  const defaultConfigJson = escapeJsonForHtml(JSON.stringify(defaultConfig));
+  const umamiUrl = sanitizeInlineScriptValue(ENV.UMAMI_URL);
+  const umamiWebsiteId = sanitizeInlineScriptValue(ENV.UMAMI_WEBSITE_ID);
+  const umamiShareId = sanitizeInlineScriptValue(ENV.UMAMI_SHARE_ID);
 
   return fs
     .readFileSync(filePath, "utf8")
     .replace("{{VERSION}}", () => pkg.version)
-    .replaceAll("{{UMAMI_URL}}", () => ENV.UMAMI_URL)
-    .replaceAll("{{UMAMI_WEBSITE_ID}}", () => ENV.UMAMI_WEBSITE_ID)
-    .replaceAll("{{UMAMI_SHARE_ID}}", () => ENV.UMAMI_SHARE_ID)
+    .replaceAll("{{UMAMI_URL}}", () => umamiUrl)
+    .replaceAll("{{UMAMI_WEBSITE_ID}}", () => umamiWebsiteId)
+    .replaceAll("{{UMAMI_SHARE_ID}}", () => umamiShareId)
     .replace("{{CHANGELOG}}", () => changelogHtml)
     .replace("{{DEFAULT_CONFIG}}", () => defaultConfigJson);
 }
@@ -53,9 +67,13 @@ publicRouter.on("GET", ["/", "/configure", "/:configBase64/configure"], (c) => {
 
 const staticMiddleware = serveStatic({ root: "./public" });
 publicRouter.use("/*", async (c, next) => {
+  if (c.req.path === "/landing.html" || c.req.path.startsWith("/dashboard")) {
+    return await next();
+  }
   const res = await staticMiddleware(c, next);
-  if (c.res.status >= 200 && c.res.status < 300 && !c.req.path.startsWith("/dashboard")) {
-    c.header("Cache-Control", CACHE_CONTROL);
+  const targetRes = res ?? c.res;
+  if (targetRes && targetRes.status >= 200 && targetRes.status < 300) {
+    targetRes.headers.set("Cache-Control", CACHE_CONTROL);
   }
   return res;
 });

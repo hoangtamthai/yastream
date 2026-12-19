@@ -1,6 +1,10 @@
-import { Context } from "hono";
+import type { Context } from "hono";
 import SubtitleService from "../../service/resource/subtitle-service.js";
 import { TTL_SECS } from "../../utils/cache.js";
+import { handleError } from "../../utils/error.js";
+import { Logger } from "../../utils/logger.js";
+
+const logger = new Logger("SUBTITLES_API");
 
 export async function subtitleApiHandler(c: Context) {
   const id = c.req.param("id");
@@ -18,7 +22,8 @@ export async function subtitleApiHandler(c: Context) {
       "Access-Control-Allow-Origin": "*",
       "Cache-Control": `max-age=${TTL_SECS.stream}, public`,
     });
-  } catch {
-    return c.text("Invalid request", 400);
+  } catch (error) {
+    handleError(error, logger, `Subtitle API handler failed (${subtitleId})`);
+    return c.text("Internal Server Error", 500);
   }
 }

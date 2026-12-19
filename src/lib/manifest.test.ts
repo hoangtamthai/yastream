@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildManifest,
   cloneDefaultConfig,
   decodeConfig,
   defaultConfig,
   encodeConfig,
+  Prefix,
 } from "./manifest.js";
 
 describe("manifest config encoding", () => {
@@ -57,5 +59,26 @@ describe("manifest config encoding", () => {
     const decoded = decodeConfig(badEncoded);
     expect(decoded.poster).toBe(defaultConfig.poster);
     expect(decoded.posterUrl).toBe("");
+  });
+
+  it("rejects oversized configs, unsafe mfpUrl, and spoofed ip fields", () => {
+    expect(decodeConfig("A".repeat(9000))).toEqual(defaultConfig);
+
+    const encodedUnsafe = Buffer.from(
+      JSON.stringify({
+        mfpUrl: "http://127.0.0.1:8888",
+        ip: "1.2.3.4",
+      }),
+      "utf-8",
+    ).toString("base64url");
+
+    const decoded = decodeConfig(encodedUnsafe);
+    expect(decoded.mfpUrl).toBe("");
+    expect(decoded.ip).toBe("");
+  });
+
+  it("includes Prefix.MKVDRAMA in manifest idPrefixes", () => {
+    const manifest = buildManifest();
+    expect(manifest.idPrefixes).toContain(Prefix.MKVDRAMA);
   });
 });

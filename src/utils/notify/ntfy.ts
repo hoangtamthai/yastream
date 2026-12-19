@@ -1,4 +1,3 @@
-import axios from "axios";
 import { ENV } from "../env.js";
 import { formatError, Logger } from "../logger.js";
 
@@ -12,14 +11,13 @@ export async function ntfy(
 ) {
   if (!ENV.NTFY_URL) return;
   try {
-    await axios.post(
-      ENV.NTFY_URL,
-      `**${title}**\n${message}`,
-      {
-        headers: { Markdown: "yes", Priority: priority },
-        timeout: 5000,
-      },
-    );
+    const res = await fetch(ENV.NTFY_URL, {
+      method: "POST",
+      headers: { Markdown: "yes", Priority: priority },
+      body: `**${title}**\n${message}`,
+      signal: AbortSignal.timeout(5000),
+    });
+    await res.body?.cancel();
   } catch (error) {
     logger.warn(`Failed to send notification | ${formatError(error)}`);
   }

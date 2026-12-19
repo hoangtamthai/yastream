@@ -1,18 +1,26 @@
 import { UserConfig } from "../lib/manifest.js";
+import { isSafePublicUrl } from "./url-validation.js";
 
 function buildMediaflowproxyUrl(
   path: string,
   url: string,
   config: UserConfig,
 ): string {
-  const baseUrl = config.mfpUrl;
-  if (!baseUrl || !url) return url;
-  const proxyUrl = new URL(path, baseUrl);
-  proxyUrl.searchParams.set("d", url);
-  if (config.mfpPass) {
-    proxyUrl.searchParams.set("api_password", config.mfpPass);
+  const baseUrl = config.mfpUrl.trim();
+  if (!baseUrl || !url || !isSafePublicUrl(baseUrl)) return url;
+  try {
+    const proxyUrl = new URL(baseUrl);
+    const cleanBasePath = proxyUrl.pathname.replace(/\/+$/, "");
+    proxyUrl.pathname = `${cleanBasePath}${path}`;
+    proxyUrl.search = "";
+    proxyUrl.searchParams.set("d", url);
+    if (config.mfpPass) {
+      proxyUrl.searchParams.set("api_password", config.mfpPass);
+    }
+    return proxyUrl.toString();
+  } catch {
+    return url;
   }
-  return proxyUrl.toString();
 }
 
 export function getMediaflowproxyM3u8Url(url: string, config: UserConfig) {

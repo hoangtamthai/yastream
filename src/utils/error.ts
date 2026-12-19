@@ -40,6 +40,8 @@ enum ErrorName {
   MKVDRAMA = "MKVDRAMA",
 }
 
+const defaultLogger = new Logger("ERROR");
+
 export class AppError extends Error {
   readonly logLevel: "warn" | "error";
 
@@ -156,7 +158,7 @@ function joinLog(message: string, detail: string): string {
 
 export function handleError(
   error: unknown,
-  logger: Logger = new Logger("ERROR"),
+  logger: Logger = defaultLogger,
   message: string = "",
 ): Error {
   if (error instanceof AppError) {
@@ -168,25 +170,15 @@ export function handleError(
   const pgCause = extractPgCause(error);
   if (pgCause && error instanceof Error) {
     const formatted = formatError(error);
-    if (pgCause.code === "23505") {
-      error.name = ErrorName.DB_UNIQUE;
+    if (pgCause.code === "23505" || pgCause.code === "23503") {
       logger.warn(joinLog(message, formatted));
       logger.debug(error.message);
-      return error;
-    }
-    if (pgCause.code === "23503") {
-      error.name = ErrorName.DB_FOREIGN_KEY;
-      logger.warn(joinLog(message, formatted));
-      logger.debug(error.message);
-      return error;
-    }
-    if (pgCause.code === "40P01" || pgCause.code === "55P03") {
-      error.name = ErrorName.DB_LOCK;
-      logger.error(joinLog(message, formatted));
       return error;
     }
     logger.error(joinLog(message, formatted));
-    logger.debug(error.message);
+    if (pgCause.code !== "40P01" && pgCause.code !== "55P03") {
+      logger.debug(error.message);
+    }
     return error;
   }
 
@@ -210,21 +202,16 @@ export function handleError(
       errMsg.includes("could not obtain lock") ||
       errMsg.includes("deadlock")
     ) {
-      error.name = ErrorName.DB_LOCK;
       logger.error(joinLog(message, formatted));
       return error;
     }
-    if (errMsg.includes("foreign key")) {
-      error.name = ErrorName.DB_FOREIGN_KEY;
+    if (
+      errMsg.includes("foreign key") ||
+      errMsg.includes("unique constraint")
+    ) {
       logger.warn(joinLog(message, formatted));
       return error;
     }
-    if (errMsg.includes("unique")) {
-      error.name = ErrorName.DB_UNIQUE;
-      logger.warn(joinLog(message, formatted));
-      return error;
-    }
-    error.name = ErrorName.ERROR;
     logger.error(joinLog(message, formatted));
     if (error.message.startsWith("Failed query:")) {
       logger.debug(error.message);

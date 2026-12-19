@@ -29,7 +29,7 @@ export abstract class BaseProvider {
     "User-Agent": ENV.USER_AGENT,
     Accept: "application/json",
     "Accept-Language": "en-US,en;q=0.5",
-    "Accept-Encoding": "gzip, deflate",
+    "Accept-Encoding": "gzip, deflate, br, zstd",
     Connection: "keep-alive",
     "Upgrade-Insecure-Requests": "1",
   };
@@ -71,12 +71,16 @@ export abstract class BaseProvider {
   }
 
   /**
-   * Resolve an image path relative to `this.baseUrl`, safely returning `""` on invalid URLs.
+   * Resolve an image path relative to `this.baseUrl`, rejecting unsafe schemes.
    */
   public imageUrl(path: string): string {
     if (!path) return "";
     try {
-      return new URL(path, this.baseUrl).toString();
+      const parsed = new URL(path, this.baseUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return "";
+      }
+      return parsed.toString();
     } catch {
       return "";
     }

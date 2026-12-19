@@ -1,10 +1,11 @@
 import { AxiosRequestConfig } from "axios";
-import { Buffer } from "buffer";
-import * as crypto from "crypto";
+import crypto from "node:crypto";
 import { axiosGet } from "../utils/axios.js";
 import { cache } from "../utils/cache.js";
+import { ENV } from "../utils/env.js";
 import { formatError, Logger, sanitizeUrl } from "../utils/logger.js";
 import { getProxyUrl } from "../utils/proxy/proxy.js";
+import { isSafePublicUrl } from "../utils/url-validation.js";
 
 const logger = new Logger("SUB");
 
@@ -28,32 +29,44 @@ const DECRYPT_KEYS: Record<"txt" | "txt1" | "default", DecryptionKey> = {
   },
 };
 
-function isEncrypted(line: string) {
-  const trimmed = line.trim();
+const BASE64_LINE_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function isEncrypted(trimmed: string) {
   // AES-128-CBC ciphertext is at least 16 bytes -> >= 24 base64 chars and a multiple of 4
   return (
     trimmed.length >= 24 &&
     trimmed.length % 4 === 0 &&
-    /^[A-Za-z0-9+/]+={0,2}$/.test(trimmed)
+    BASE64_LINE_REGEX.test(trimmed)
   );
 }
 
+function unwrapJsonString(data: string): string {
+  const trimmed = data.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") return parsed;
+    } catch {
+      // fall through
+    }
+  }
+  return data.replace(/\\n/g, "\n").replace(/\\r/g, "\r");
+}
+
 function decrypt(data: string, key: Buffer, iv: Buffer): string {
-  const normalizedData = data
-    .replace(/\\n/g, "\n")
-    .replace(/\\r/g, "\r")
-    .replace(/"/g, "");
+  const normalizedData = unwrapJsonString(data);
   const lines = normalizedData.split(/\r?\n/);
   return lines
     .map((line) => {
-      if (isEncrypted(line)) {
+      const trimmed = line.trim();
+      if (isEncrypted(trimmed)) {
         try {
           const decipher = crypto.createDecipheriv("aes-128-cbc", key, iv);
-          let decryptedLine = decipher.update(line.trim(), "base64", "utf8");
+          let decryptedLine = decipher.update(trimmed, "base64", "utf8");
           decryptedLine += decipher.final("utf8");
           return decryptedLine;
         } catch {
-          logger.warn(`Fail to decrypt | ${line}`);
+          logger.warn(`Fail to decrypt | ${trimmed}`);
           return line;
         }
       }
@@ -72,6 +85,10 @@ function detectFormat(url: string): "txt" | "txt1" | "default" {
 export async function getSetDecryptedSubtitle(
   subtitleUrl: string,
 ): Promise<string | null> {
+  if (!isSafePublicUrl(subtitleUrl)) {
+    return null;
+  }
+
   const decryptSubKey = `decrypt_sub:${subtitleUrl}`;
   const cached: string | null = cache.get(decryptSubKey);
   if (cached !== null) {
@@ -83,10 +100,23 @@ export async function getSetDecryptedSubtitle(
     const config: AxiosRequestConfig = {
       responseType: "text",
       timeout: 20000,
+      maxRedirects: 0,
+      maxContentLength: 2 * 1024 * 1024,
     };
-    let encryptedData = await axiosGet<string>(subtitleUrl, config);
-    if (!encryptedData && proxiedUrl !== subtitleUrl) {
+
+    let encryptedData: string | null = null;
+    const preferProxy = ENV.PROXY_KISSKH_SUBTITLE && proxiedUrl !== subtitleUrl;
+    if (preferProxy) {
       encryptedData = await axiosGet<string>(proxiedUrl, config);
+    } else {
+      try {
+        encryptedData = await axiosGet<string>(subtitleUrl, config);
+      } catch {
+        encryptedData = null;
+      }
+      if (!encryptedData && proxiedUrl !== subtitleUrl) {
+        encryptedData = await axiosGet<string>(proxiedUrl, config);
+      }
     }
     if (!encryptedData) return null;
 
@@ -98,7 +128,9 @@ export async function getSetDecryptedSubtitle(
     cache.set(decryptSubKey, decrypted);
     return decrypted;
   } catch (error) {
-    logger.warn(`Failed to decrypt | ${sanitizeUrl(subtitleUrl)} | ${formatError(error)}`);
+    logger.warn(
+      `Failed to decrypt | ${sanitizeUrl(subtitleUrl)} | ${formatError(error)}`,
+    );
     return null;
   }
 }

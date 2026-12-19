@@ -10,7 +10,11 @@ export function filterPixeldrainUrls(urls: string[]) {
 
 export function getPixeldrainDownloadUrl(url: string): string {
   // https://pixeldrain.com/u/wimmXq88 -> https://pixeldrain.com/api/file/wimmXq88
-  const id = new URL(url).pathname.replace(/\/+$/, "").split("/").pop();
-  if (!id) return url;
-  return `${PIXELDRAIN_ORIGIN}/api/file/${id}`;
+  try {
+    const id = new URL(url).pathname.replace(/\/+$/, "").split("/").pop();
+    if (!id) return url;
+    return `${PIXELDRAIN_ORIGIN}/api/file/${encodeURIComponent(id)}`;
+  } catch {
+    return url;
+  }
 }

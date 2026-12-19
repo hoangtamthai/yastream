@@ -1,17 +1,25 @@
 export function toAbsoluteM3u8(url: string, playlist: string) {
-  const lines = playlist.split(/\r?\n/);
-  if (!lines.some((line) => line.trim().startsWith("#EXTM3U"))) {
+  if (!playlist.includes("#EXTM3U")) {
     return playlist;
   }
 
+  let baseUrl: URL | null = null;
+  try {
+    baseUrl = new URL(url);
+  } catch {
+    baseUrl = null;
+  }
+
   const resolveUri = (uri: string): string => {
+    if (!baseUrl) return uri;
     try {
-      return new URL(uri, url).toString();
+      return new URL(uri, baseUrl).toString();
     } catch {
       return uri;
     }
   };
 
+  const lines = playlist.split(/\r?\n/);
   return lines
     .map((rawLine) => {
       const line = rawLine.trim();

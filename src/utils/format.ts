@@ -1,6 +1,11 @@
 import { ENV } from "./env.js";
 import { StreamInfo, toQuality } from "./info.js";
 
+const SORTED_MATCH_IGNORES = [...ENV.MATCH_IGNORES]
+  .map((term) => term.toLowerCase().trim())
+  .filter(Boolean)
+  .sort((a, b) => b.length - a.length);
+
 export function formatStreamTitle(
   title: string,
   year?: number,
@@ -42,8 +47,9 @@ export function extractTitle(rawTitle: string) {
   const cleanTitle = rawTitle
     .replace(YEAR_SYNTAX_REGEX, (_match, yearGroup) => {
       year = parseInt(yearGroup, 10);
-      return "";
+      return " ";
     })
+    .replace(/\s+/g, " ")
     .trim();
   const { title, season } = extractSeason(cleanTitle);
   return { title, year, season };
@@ -55,16 +61,20 @@ export function extractSeason(rawTitle: string) {
   const cleanTitle = rawTitle
     .replace(/Season\s+(\d+)/i, (_match, seasonGroup) => {
       season = parseInt(seasonGroup, 10);
-      return "";
+      return " ";
     })
+    .replace(/\s+/g, " ")
     .trim();
   return { title: cleanTitle, season };
 }
 
 export function normalize(str: string) {
-  let result = str.toLowerCase();
-  for (const matchIgnore of ENV.MATCH_IGNORES) {
-    result = result.replaceAll(matchIgnore.toLowerCase(), "");
+  let result = str
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  for (const matchIgnore of SORTED_MATCH_IGNORES) {
+    result = result.replaceAll(matchIgnore, "");
   }
   return result
     .replace(/(\d+)(st|nd|rd|th)/g, "$1") // fix 2nd season -> 2 season
@@ -88,16 +98,45 @@ export function parseOrigin(url: string) {
 }
 
 /**
+ * Parse a release year safely in UTC without local-timezone off-by-one shifts.
+ */
+export function safeParseYear(
+  value: number | string | undefined | null,
+  fallbackYear = new Date().getUTCFullYear(),
+): number {
+  if (typeof value === "number") {
+    return Number.isInteger(value) && value >= 1900 && value <= 2100
+      ? value
+      : fallbackYear;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const leadingYear = /^(\d{4})(?:$|\D)/.exec(trimmed);
+    if (leadingYear?.[1]) {
+      const y = parseInt(leadingYear[1], 10);
+      if (y >= 1900 && y <= 2100) return y;
+    }
+    const parsed = new Date(trimmed);
+    if (!Number.isNaN(parsed.getTime())) {
+      const y = parsed.getUTCFullYear();
+      if (y >= 1900 && y <= 2100) return y;
+    }
+  }
+  return fallbackYear;
+}
+
+/**
  * Parse a human-readable size string (e.g. "1.2 GB", "512 MB") into GB string.
  */
 export function parseSizeToGb(sizeText: string): string {
   const trimmed = sizeText.trim();
-  if (trimmed.includes("GB")) {
-    return trimmed.replace(/GB/i, "").trim();
+  if (/gb/i.test(trimmed)) {
+    const gb = parseFloat(trimmed.replace(/gb/i, "").trim());
+    return Number.isFinite(gb) && gb > 0 ? gb.toFixed(2).replace(/\.00$/, "") : "";
   }
-  if (trimmed.includes("MB")) {
-    const mb = parseFloat(trimmed.replace(/MB/i, "").trim());
-    return Number.isFinite(mb) ? (mb / 1024).toFixed(2) : "";
+  if (/mb/i.test(trimmed)) {
+    const mb = parseFloat(trimmed.replace(/mb/i, "").trim());
+    return Number.isFinite(mb) && mb > 0 ? (mb / 1024).toFixed(2) : "";
   }
   return "";
 }

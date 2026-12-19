@@ -2,13 +2,19 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { EStream, StreamInsert } from "../db/schema/stream.js";
 import { axiosGet } from "./axios.js";
+import { cache, TTL_MS } from "./cache.js";
+import { createSemaphore, createSingleflight } from "./concurrency.js";
+import { hashSHA256 } from "./crypto.js";
 import { ENV } from "./env.js";
 import { handleError, ProbeInfoError } from "./error.js";
-import { Logger } from "./logger.js";
+import { formatError, Logger, sanitizeUrl } from "./logger.js";
 import { getWebshareProxyUrl } from "./proxy/webshare.js";
+import { isSafePublicUrl } from "./url-validation.js";
 
 const execFileAsync = promisify(execFile);
 const logger = new Logger("INFO");
+const ffprobeSemaphore = createSemaphore(ENV.FFPROBE_CONCURRENCY);
+const probeSingleflight = createSingleflight();
 
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
@@ -87,22 +93,35 @@ export async function probeStreamInfo(
   url: string,
   headers?: Record<string, string>,
 ): Promise<StreamInfo | undefined> {
-  let info: StreamInfo | undefined = undefined;
-  const sanitizedHeaders = sanitizeRequestHeaders(headers);
-  try {
-    const uri = new URL(url);
-    if (uri.protocol !== "http:" && uri.protocol !== "https:") {
-      return undefined;
-    }
-    if (uri.pathname.endsWith(".m3u8")) {
-      info = await probeM3u8(url, sanitizedHeaders);
-    } else {
-      info = await probeMp4(url, sanitizedHeaders);
-    }
-  } catch (error) {
-    handleError(error, logger, `Fail to probe stream info | ${url}`);
+  if (!isSafePublicUrl(url)) {
+    return undefined;
   }
-  return info;
+  const sanitizedHeaders = sanitizeRequestHeaders(headers);
+  const probeKey = `probe:${hashSHA256(url)}`;
+  const cached = cache.get(probeKey) as StreamInfo | null;
+  if (cached) return cached;
+
+  return probeSingleflight(probeKey, async () => {
+    let info: StreamInfo | undefined = undefined;
+    try {
+      const uri = new URL(url);
+      if (uri.pathname.endsWith(".m3u8")) {
+        info = await probeM3u8(url, sanitizedHeaders);
+      } else {
+        info = await probeMp4(url, sanitizedHeaders);
+      }
+      if (info && checkWorkingStream(info)) {
+        cache.set(probeKey, info, TTL_MS.stream);
+      }
+    } catch (error) {
+      handleError(
+        error,
+        logger,
+        `Fail to probe stream info | ${sanitizeUrl(url)}`,
+      );
+    }
+    return info;
+  });
 }
 
 function extractResolution(streams?: ProbeStream[]): Resolution | undefined {
@@ -123,7 +142,7 @@ async function probeMp4(
   url: string,
   headers?: Record<string, string>,
 ): Promise<StreamInfo | undefined> {
-  logger.log(`GET mp4 info | ${url}`);
+  logger.log(`GET mp4 info | ${sanitizeUrl(url)}`);
   const data = await getProbeInfo(url, headers);
   if (!data) return undefined;
   const duration = Number(data.format?.duration);
@@ -151,7 +170,7 @@ async function probeM3u8(
   url: string,
   headers?: Record<string, string>,
 ): Promise<StreamInfo | undefined> {
-  logger.log(`GET m3u8 | ${url}`);
+  logger.log(`GET m3u8 | ${sanitizeUrl(url)}`);
   const data = await axiosGet<string>(url, headers ? { headers } : undefined);
   if (!data) return undefined;
   const lines = data.split(/\r?\n/);
@@ -172,12 +191,10 @@ async function probeM3u8(
         totalDuration += currentDuration;
       }
     } else if (!firstSegmentUrl && !line.startsWith("#")) {
-      if (line.startsWith("http")) {
-        firstSegmentUrl = line;
-      } else if (line.startsWith("//")) {
-        firstSegmentUrl = `https:${line}`;
-      } else {
+      try {
         firstSegmentUrl = new URL(line, url).toString();
+      } catch {
+        // ignore invalid line
       }
     } else if (line.startsWith("#EXT-X-BYTERANGE:")) {
       const length = parseInt(line.split(":")[1]?.split("@")[0] || "", 10);
@@ -189,15 +206,27 @@ async function probeM3u8(
 
   let gb = totalSizeInBytes / (1024 * 1024 * 1024);
   let probeResult: ProbeInfo | null = null;
-  logger.debug(`First segment ${firstSegmentUrl}`);
+  let probedSegment = false;
+  if (firstSegmentUrl) {
+    logger.debug(`First segment ${sanitizeUrl(firstSegmentUrl)}`);
+  }
   try {
-    if (firstSegmentUrl && isValidSegmentUrl(firstSegmentUrl)) {
+    if (
+      firstSegmentUrl &&
+      isSafePublicUrl(firstSegmentUrl) &&
+      isValidSegmentUrl(firstSegmentUrl)
+    ) {
+      probedSegment = true;
       probeResult = await getProbeInfo(firstSegmentUrl, headers);
     } else {
       probeResult = await getProbeInfo(url, headers);
     }
   } catch (error) {
-    handleError(error, logger, `Fail to probe stream info | ${url}`);
+    handleError(
+      error,
+      logger,
+      `Fail to probe stream info | ${sanitizeUrl(url)}`,
+    );
   }
 
   const probeDuration = Number(probeResult?.format?.duration);
@@ -211,8 +240,22 @@ async function probeM3u8(
     info.minutes = getMinutes(totalDuration);
   }
   const probeSize = Number(probeResult?.format?.size);
-  if (gb === 0 && Number.isFinite(probeSize) && probeSize > 0) {
-    gb = probeSize;
+  const probeBitRate = Number(probeResult?.streams?.[0]?.bit_rate);
+  if (gb === 0) {
+    if (probedSegment && totalDuration > 0) {
+      if (Number.isFinite(probeBitRate) && probeBitRate > 0) {
+        gb = (probeBitRate * totalDuration) / 8 / (1024 * 1024 * 1024);
+      } else if (
+        Number.isFinite(probeSize) &&
+        probeSize > 0 &&
+        Number.isFinite(probeDuration) &&
+        probeDuration > 0
+      ) {
+        gb = (probeSize / probeDuration) * totalDuration;
+      }
+    } else if (Number.isFinite(probeSize) && probeSize > 0) {
+      gb = probeSize;
+    }
   }
   if (gb > 0) info.size = gb;
 
@@ -221,7 +264,7 @@ async function probeM3u8(
 
   if (resolution) {
     logger.log(
-      `${url} | ${info.hours ?? 0} hours ${info.minutes ?? 0} minutes, ${gb.toFixed(2)} GB, ${resolution.width} x ${resolution.height}`,
+      `${sanitizeUrl(url)} | ${info.hours ?? 0} hours ${info.minutes ?? 0} minutes, ${gb.toFixed(2)} GB, ${resolution.width} x ${resolution.height}`,
     );
   }
   return checkWorkingStream(info) ? info : undefined;
@@ -230,7 +273,11 @@ async function probeM3u8(
 function isValidSegmentUrl(url: string) {
   try {
     const pathname = new URL(url).pathname.toLowerCase();
-    return pathname.endsWith("ts") || pathname.endsWith("png");
+    return (
+      pathname.endsWith(".ts") ||
+      pathname.endsWith(".png") ||
+      pathname.endsWith(".m4s")
+    );
   } catch {
     return false;
   }
@@ -259,6 +306,10 @@ export function getFfprobeArgs(
     "ALL",
     "-extension_picky",
     "0",
+    "-protocol_whitelist",
+    "http,https,tcp,tls,crypto",
+    "-rw_timeout",
+    "8000000",
   ];
   const sanitizedHeaders = sanitizeRequestHeaders(headers);
   if (sanitizedHeaders) {
@@ -268,43 +319,96 @@ export function getFfprobeArgs(
         .join("\r\n") + "\r\n";
     args.push("-headers", headerLines);
   }
-  if (ENV.PROXY_WEBSHARE_FFPROBE_ENABLED) {
-    const proxyUrl = getWebshareProxyUrl();
-    if (proxyUrl) {
-      args.push("-http_proxy", proxyUrl);
-    }
-  }
   args.push(url);
   return args;
+}
+
+function buildFfprobeEnv(): Record<string, string | undefined> | undefined {
+  if (!ENV.PROXY_WEBSHARE_FFPROBE_ENABLED) return undefined;
+  const proxyUrl = getWebshareProxyUrl();
+  if (!proxyUrl) return undefined;
+  return {
+    ...process.env,
+    HTTP_PROXY: proxyUrl,
+    HTTPS_PROXY: proxyUrl,
+    http_proxy: proxyUrl,
+    https_proxy: proxyUrl,
+  };
+}
+
+async function runFfprobe(
+  args: string[],
+  env?: Record<string, string | undefined>,
+): Promise<string> {
+  if (typeof Bun !== "undefined") {
+    const proc = Bun.spawn(["ffprobe", ...args], {
+      stdout: "pipe",
+      stderr: "pipe",
+      ...(env ? { env } : {}),
+    });
+    const timer = setTimeout(() => {
+      try {
+        proc.kill();
+      } catch {
+        // ignore if already exited
+      }
+    }, 10000);
+    try {
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      if (exitCode !== 0) {
+        throw new Error(stderr.trim() || `ffprobe exited with ${exitCode}`);
+      }
+      return stdout;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const { stdout } = await execFileAsync("ffprobe", args, {
+    timeout: 10000,
+    ...(env ? { env } : {}),
+  });
+  return stdout;
 }
 
 export async function getProbeInfo(
   url: string,
   headers?: Record<string, string>,
 ): Promise<ProbeInfo | null> {
-  try {
-    const { stdout } = await execFileAsync(
-      "ffprobe",
-      getFfprobeArgs(url, headers),
-      {
-        timeout: 10000,
-      },
-    );
-    const data: ProbeInfo = JSON.parse(stdout);
-    const bitRate = Number(data.streams?.[0]?.bit_rate);
-    const duration = Number(data.format?.duration);
-    const rawSize = Number(data.format?.size);
-    if (Number.isFinite(bitRate) && Number.isFinite(duration) && bitRate > 0 && duration > 0) {
-      data.format.size = (bitRate * duration) / 8 / (1024 * 1024 * 1024);
-    } else if (Number.isFinite(rawSize) && rawSize > 0) {
-      data.format.size = rawSize / (1024 * 1024 * 1024);
-    } else if (data.format) {
-      data.format.size = 0;
-    }
-    return data;
-  } catch {
-    throw new ProbeInfoError("FFprobe failed");
+  if (!isSafePublicUrl(url)) {
+    throw new ProbeInfoError(`Unsafe URL blocked for ffprobe`);
   }
+  const args = getFfprobeArgs(url, headers);
+  const env = buildFfprobeEnv();
+
+  return ffprobeSemaphore(async () => {
+    try {
+      const stdout = await runFfprobe(args, env);
+      const data: ProbeInfo = JSON.parse(stdout);
+      const bitRate = Number(data.streams?.[0]?.bit_rate);
+      const duration = Number(data.format?.duration);
+      const rawSize = Number(data.format?.size);
+      if (
+        Number.isFinite(bitRate) &&
+        Number.isFinite(duration) &&
+        bitRate > 0 &&
+        duration > 0
+      ) {
+        data.format.size = (bitRate * duration) / 8 / (1024 * 1024 * 1024);
+      } else if (Number.isFinite(rawSize) && rawSize > 0) {
+        data.format.size = rawSize / (1024 * 1024 * 1024);
+      } else if (data.format) {
+        data.format.size = 0;
+      }
+      return data;
+    } catch (error) {
+      throw new ProbeInfoError(`FFprobe failed: ${formatError(error)}`);
+    }
+  });
 }
 
 export function toQuality(resolution: Resolution) {
@@ -354,7 +458,9 @@ export function applyStreamInfoToRow(
   }
 }
 
-export function parseInfo(stream: EStream) {
+export function parseInfo(
+  stream: Pick<EStream, "size" | "duration" | "resolution">,
+) {
   const info: StreamInfo = {};
   if (stream.size) {
     const size = parseFloat(stream.size);
@@ -371,7 +477,12 @@ export function parseInfo(stream: EStream) {
     const [widthStr, heightStr] = stream.resolution.split("x");
     const width = widthStr ? parseInt(widthStr, 10) : NaN;
     const height = heightStr ? parseInt(heightStr, 10) : NaN;
-    if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+    if (
+      Number.isFinite(width) &&
+      Number.isFinite(height) &&
+      width > 0 &&
+      height > 0
+    ) {
       info.resolution = { width, height };
     }
   }

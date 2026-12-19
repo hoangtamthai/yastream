@@ -1,46 +1,82 @@
-// URL validation utilities for exact hostname matching
-// Prevents substring attacks and ensures secure URL validation
+// URL validation utilities for exact/subdomain hostname matching & SSRF prevention
 
-function extractHost(input: string): string {
+const HTTP_SCHEME_RE = /^https?:\/\//i;
+
+function extractHost(input: string): { host: string; fromUrl: boolean } {
   const trimmed = input.trim();
-  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-    return new URL(trimmed).hostname.toLowerCase();
+  if (HTTP_SCHEME_RE.test(trimmed)) {
+    return {
+      host: new URL(trimmed).hostname.toLowerCase().replace(/\.$/, ""),
+      fromUrl: true,
+    };
   }
-  return trimmed.toLowerCase();
+  if (trimmed.includes("://")) {
+    throw new Error("Unsupported protocol");
+  }
+  return {
+    host: trimmed.toLowerCase().replace(/\.$/, ""),
+    fromUrl: false,
+  };
 }
 
-function hostMatches(candidate: string, targetHost: string): boolean {
-  const normalizedTarget = extractHost(targetHost);
-  if (candidate === normalizedTarget) return true;
-  // Support short hoster labels without TLD (e.g. "pixeldrain" matching "pixeldrain.com")
-  if (!candidate.includes(".")) {
-    return candidate === normalizedTarget.replace(/\.[^.]+$/, "");
+function hostMatches(
+  candidate: string,
+  targetHost: string,
+  fromUrl: boolean,
+): boolean {
+  const normalizedTarget = extractHost(targetHost).host;
+  if (!candidate || !normalizedTarget) return false;
+  if (fromUrl && !candidate.includes(".")) {
+    // Reject single-label internal hostnames like http://ouo:8191 or http://gofile/
+    return false;
+  }
+  if (
+    candidate === normalizedTarget ||
+    candidate.endsWith(`.${normalizedTarget}`)
+  ) {
+    return true;
   }
   return false;
 }
 
 /**
- * Checks if a URL's hostname (or short host label) matches the given host.
- * Prevents substring attacks like evil.example.com matching example.com.
+ * Checks if a URL's hostname (or dotted host) matches the given host or its subdomains.
+ * Prevents substring attacks like evil.example.com matching example.com, and rejects
+ * single-label internal hostnames on http(s) URLs.
  */
 export function matchesHost(url: string, host: string): boolean {
   try {
-    return hostMatches(extractHost(url), host);
+    const { host: candidate, fromUrl } = extractHost(url);
+    return hostMatches(candidate, host, fromUrl);
   } catch {
     return false;
   }
 }
 
 /**
- * Checks if a URL's hostname (or short host label) matches any of the given hosts.
+ * Checks if a URL's hostname (or dotted host) matches any of the given hosts or their subdomains.
  */
 export function matchesAnyHost(url: string, hosts: string[]): boolean {
   try {
-    const candidate = extractHost(url);
-    return hosts.some((h) => hostMatches(candidate, h));
+    const { host: candidate, fromUrl } = extractHost(url);
+    return hosts.some((h) => hostMatches(candidate, h, fromUrl));
   } catch {
     return false;
   }
+}
+
+/**
+ * Matches either a bare hoster label without TLD (e.g. "pixeldrain" -> "pixeldrain.com")
+ * or a full URL/hostname against the target host.
+ */
+export function matchesHosterLabel(label: string, host: string): boolean {
+  const trimmed = label.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (!HTTP_SCHEME_RE.test(trimmed) && !trimmed.includes(".")) {
+    const normalizedTarget = extractHost(host).host;
+    return trimmed === normalizedTarget.replace(/\.[^.]+$/, "");
+  }
+  return matchesHost(trimmed, host);
 }
 
 /**

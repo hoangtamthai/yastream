@@ -1,16 +1,19 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../db/query/job.js", () => ({
+  claimNextJob: vi.fn().mockResolvedValue(undefined),
   countJob: vi.fn().mockResolvedValue([{ count: 3 }]),
   getFirstJob: vi.fn().mockResolvedValue(undefined),
   getJobById: vi.fn().mockResolvedValue(undefined),
   insertJobs: vi.fn().mockResolvedValue(undefined),
+  recoverStaleRunningJobs: vi.fn().mockResolvedValue(undefined),
   upsertJobs: vi.fn().mockResolvedValue(undefined),
 }));
 
 const {
-  getJob,
+  drainJobs,
   getJobQueue,
+  initJobs,
   registerMkvdramaJobRunner,
   startCronJob,
   stopCronJob,
@@ -31,16 +34,13 @@ describe("Job Service", () => {
     expect(queue).toEqual({ total: 3, wait: 2 });
   });
 
-  it("returns null for missing job ids", async () => {
-    expect(await getJob("missing-job")).toBeNull();
-  });
-
-  it("accepts a runner registration", () => {
-    expect(() =>
-      registerMkvdramaJobRunner({
-        runMkvdramaStream: vi.fn(),
-        runMkvdramaScrape: vi.fn(),
-      }),
-    ).not.toThrow();
+  it("accepts a runner registration, initJobs, and drainJobs", async () => {
+    const runner = {
+      runMkvdramaStream: vi.fn(),
+      runMkvdramaScrape: vi.fn(),
+    };
+    expect(() => registerMkvdramaJobRunner(runner)).not.toThrow();
+    await expect(initJobs(runner)).resolves.toBeUndefined();
+    await expect(drainJobs(100)).resolves.toBeUndefined();
   });
 });
