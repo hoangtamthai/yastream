@@ -11,15 +11,7 @@ on:
 jobs:
   verify:
     if: github.event_name == 'pull_request'
-    # Jog Personal requires a private repo. Keep forks and outside PRs on GitHub.
-    runs-on: >-
-      ${{ vars.JOG_ENABLED == 'true'
-          && github.event.pull_request.head.repo.id == github.event.repository.id
-          && (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
-              || github.event.pull_request.user.login == 'dependabot[bot]')
-          && (github.event.repository.private && 'jog'
-              || github.event.repository.owner.type == 'Organization' && 'jog-4vcpu')
-          || 'ubuntu-latest' }}
+    runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: oven-sh/setup-bun@v2
@@ -31,11 +23,7 @@ jobs:
 
   build:
     if: github.event_name != 'pull_request'
-    runs-on: >-
-      ${{ vars.JOG_ENABLED == 'true'
-          && (github.event.repository.private && 'jog'
-              || github.event.repository.owner.type == 'Organization' && 'jog-4vcpu')
-          || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -86,9 +74,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta-main.outputs.tags }}
           labels: ${{ steps.meta-main.outputs.labels }}
-          # Jog already caches layers for the default Buildx builder.
-          cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha' || '' }}
-          cache-to: ${{ runner.environment == 'github-hosted' && 'type=gha,mode=max' || '' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Build and push dev
         if: github.ref == 'refs/heads/dev'
@@ -99,8 +86,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta-dev.outputs.tags }}
           labels: ${{ steps.meta-dev.outputs.labels }}
-          cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha' || '' }}
-          cache-to: ${{ runner.environment == 'github-hosted' && 'type=gha,mode=max' || '' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Trigger Komodo deploy (main)
         if: github.ref == 'refs/heads/main'

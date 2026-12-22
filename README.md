@@ -66,11 +66,7 @@ To help with adding more providers, you can directly contact me.
 
 ### GitHub Actions runners
 
-The [CI workflow](.github/workflows/docker-publish.yml) uses GitHub-hosted runners by default. [Jog Personal](https://usejog.com/legal/) supports private repositories only. Public repositories on personal accounts and pull requests from forks stay on GitHub.
-
-For an eligible repository, [set up Jog](https://usejog.com/docs/) and confirm it can accept jobs before setting the Actions repository variable `JOG_ENABLED` to `true`. This moves trusted same-repository PR checks and push builds, including deployment steps, to `jog` for private repositories or `jog-4vcpu` for public organization repositories. Keep [automatic Docker layer caching](https://usejog.com/docs/runners/#docker-builds) enabled on Jog.
-
-Remove `JOG_ENABLED` or set it to `false` to use GitHub-hosted runners for new runs. GitHub does not reroute a job already queued for Jog.
+[PR verification](.github/workflows/docker-publish.yml) requests a [Jog runner](https://usejog.com/docs/runners/#public-repositories) for same-repository PRs by owners, members and collaborators. Other PRs use `ubuntu-latest`. Docker publishing and Komodo deployments always use GitHub-hosted runners.
 
 ### Start the source
 
