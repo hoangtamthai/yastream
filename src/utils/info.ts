@@ -11,7 +11,7 @@ import { ENV } from "./env.js";
 import { handleError, ProbeInfoError } from "./error.js";
 import { formatError, Logger, sanitizeUrl } from "./logger.js";
 import { getWebshareProxyUrl } from "./proxy/webshare.js";
-import { isSafePublicUrl } from "./url-validation.js";
+import { isSafePublicUrl, urlExpiry } from "./url-validation.js";
 
 const execFileAsync = promisify(execFile);
 const logger = new Logger("INFO");
@@ -126,7 +126,7 @@ export function optionalStreamInfo(
   headers?: Record<string, string>,
   snapshot?: Playlist,
 ) {
-  if (!isSafePublicUrl(url)) return;
+  if (!isSafePublicUrl(url) || urlExpiry(url) <= Date.now()) return;
   const key = probeId(url, headers);
   const known = cache.get<StreamInfo>(key);
   if (known) return known;
@@ -138,6 +138,7 @@ export function optionalStreamInfo(
   }
   if (!cache.get(`${key}:cooldown`)) {
     probing.enqueue("probe", key, async () => {
+      if (urlExpiry(url) <= Date.now()) return;
       if (!(await probeStreamInfo(url, headers, snapshot)))
         cache.set(`${key}:cooldown`, true, 60_000);
     });

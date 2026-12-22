@@ -6,6 +6,7 @@ Yastream waits for **all selected providers that support the requested ID**. It 
 
 - Concurrent requests with the same resource, content ID, episode and relevant options share one operation per server process. Provider eligibility is checked first. Stream keys include a digest of credentials, proxy settings and IP scope. Provider results keep the original ID namespace, so a TMDB number and the same TVDB number cannot collide.
 - A complete stream or subtitle list can be cached for up to 30 minutes. The earliest source expiry, recognized signed URL expiry and remaining database validity can shorten that window. Each hit reports the time left. A missing provider, failed lookup or job notice prevents caching the whole list. Successful providers remain reusable. A successful search with a verified empty result can be held for 30 seconds.
+- Yastream rechecks signed links after the last provider finishes. It recognizes Unix timestamps in `expires`, `Expires`, `expire` and `exp`, including links inside MediaFlow and subtitle URLs. Opaque signatures rely on the provider's cache lifetime.
 - Streams containing credentials or IP-bound settings and catalogs with custom poster templates use `private, no-store`. Incomplete stream and subtitle responses use `no-store`.
 - Expired direct links need a valid public HLS playlist or a bounded video byte-range response. Failed checks fall back to provider resolution. Hoster and TorBox links use their own resolution paths.
 - Optional stream information can arrive on a later request. Yastream reuses matching playlists, includes available information immediately and limits the cache lifetime of a response awaiting more details to 15 seconds. The subprocess queue has two workers and 24 waiting places. Protected KissKH subtitle bodies load when a track is selected.
@@ -26,7 +27,9 @@ These are request counts from controlled fixtures. They do not predict productio
 
 Search previews preserve localized and original titles. Known IDs skip title search. Only missing IMDb mappings need [external IDs](https://developer.themoviedb.org/reference/tv-series-external-ids). [Find](https://developer.themoviedb.org/reference/find-by-id) resolves IMDb and TVDB series IDs. TVDB movies and unmatched series use the TVDB fallback when configured. Detail pages can [append](https://developer.themoviedb.org/docs/append-to-response) art and IDs. Image sizes come from [configuration](https://developer.themoviedb.org/reference/configuration-details) with per-asset defaults.
 
-Prepared pages refresh after one hour. A stale hit starts one refresh and immediately returns the saved page. An unsuccessful refresh leaves the previous page usable until its four-hour expiration. Initial artwork has a client lifetime of at most 30 seconds and becomes eligible for another refresh after a minute. Mapping lookups and writes are batched by page when PostgreSQL is enabled. No schema migration is required.
+Prepared pages refresh after one hour. A stale hit starts one refresh and immediately returns the saved page. An unsuccessful refresh leaves the previous page usable until its four-hour expiration. Initial artwork has a client lifetime of at most 30 seconds and becomes eligible for another refresh after a minute.
+
+With PostgreSQL enabled, Yastream batches mapping lookups and writes by page. It saves a mapping only when the parent ID is confirmed. A failed cache read falls back to provider resolution. No schema migration is required.
 
 ## Configuration
 

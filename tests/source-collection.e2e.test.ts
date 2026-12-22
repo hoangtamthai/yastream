@@ -165,13 +165,28 @@ describe("full selected source collection", () => {
         `https://addon.example/subtitle/${encodeURIComponent(expiring)}`,
       ),
     ).toBe(1_900_000_001_000);
+    const proxied = `https://proxy.example/base/proxy/hls/manifest.m3u8?d=${encodeURIComponent(expiring)}`;
     const result = collect(async (name) => {
-      if (name === Provider.ASIANTV) return [{ url: expiring }];
+      if (name === Provider.ASIANTV)
+        return [{ url: expiring }, { url: proxied }];
       await new Promise((resolve) => setTimeout(resolve, 2000));
       return [slow];
     });
     await vi.advanceTimersByTimeAsync(2000);
     expect(await result).toEqual({ items: [slow] });
+  });
+
+  it("uses the expiry inside a MediaFlow transcode URL but ignores unrelated query parameters", () => {
+    const encoded = encodeURIComponent(
+      "https://cdn.example/video?Expires=1900000001000",
+    );
+    expect(
+      urlExpiry(
+        `https://proxy.example/proxy/transcode/playlist.m3u8?d=${encoded}`,
+      ),
+    ).toBe(1_900_000_001_000);
+    expect(urlExpiry(`https://cdn.example/other?d=${encoded}`)).toBe(Infinity);
+    expect(urlExpiry("https://cdn.example/video?exp=3600")).toBe(Infinity);
   });
 
   it("only holds a confirmed no-match for 30 seconds, never a failure disguised as []", async () => {

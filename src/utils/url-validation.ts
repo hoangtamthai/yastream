@@ -60,12 +60,18 @@ export function urlExpiry(url: string) {
     return Infinity;
   try {
     let source = new URL(url);
+    // Unwrap only the routes Yastream generates. Other providers may use
+    // a "d" parameter for unrelated data.
+    let wrapped: string | null = null;
     if (source.pathname.startsWith("/subtitle/")) {
-      const wrapped = decodeURIComponent(
-        source.pathname.slice("/subtitle/".length),
-      );
-      if (/^https?:\/\//i.test(wrapped)) source = new URL(wrapped);
+      wrapped = decodeURIComponent(source.pathname.slice("/subtitle/".length));
+    } else if (
+      source.pathname.endsWith("/proxy/hls/manifest.m3u8") ||
+      source.pathname.endsWith("/proxy/transcode/playlist.m3u8")
+    ) {
+      wrapped = source.searchParams.get("d");
     }
+    if (wrapped && /^https?:\/\//i.test(wrapped)) source = new URL(wrapped);
     const params = source.searchParams;
     const raw =
       params.get("expires") ??
