@@ -42,9 +42,12 @@ import {
   MKVDRAMA_ORIGIN,
   VIEWCRATE_HOST,
 } from "../utils/constant.js";
-import { hashMD5 } from "../utils/crypto.js";
 import { getOrigin } from "../utils/domain.js";
-import { handleError, MkvdramaError, OuoError } from "../utils/error.js";
+import {
+  handleProviderError,
+  MkvdramaError,
+  OuoError,
+} from "../utils/error.js";
 import { Quality } from "../utils/info.js";
 import { ntfy } from "../utils/notify/ntfy.js";
 import { matchesAnyHost, matchesHost } from "../utils/url-validation.js";
@@ -104,9 +107,6 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
     if (!search) return [];
     this.logger.log(`Search | ${search}`);
     const url = `${this.baseUrl}/search?q=${encodeURIComponent(search)}`;
-    const cacheKey = `search:${this.name}:${url}`;
-    const cacheResult: MetaPreview[] | null = cache.get(cacheKey);
-    if (cacheResult) return cacheResult;
     const items = await this.getItems(url);
     const catalog: MetaPreview[] = items.map((item) => ({
       id: `${this.name}:${item.id}`,
@@ -114,9 +114,6 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
       name: item.title,
       poster: item.poster,
     }));
-    if (catalog.length > 0) {
-      cache.set(cacheKey, catalog, 30 * 60 * 1000);
-    }
     return catalog;
   }
 
@@ -126,9 +123,6 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
   ): Promise<MetaPreview[]> {
     const { id, type, extra } = args;
     const skip = extra.skip;
-    const cacheKey = `catalog:${this.name}:${id}:${skip ?? 0}`;
-    const cacheResult: MetaPreview[] | null = cache.get(cacheKey);
-    if (cacheResult) return cacheResult;
 
     const [, , country] = id.split(".");
     const page = this.getPage(this.pageSize, skip);
@@ -141,9 +135,6 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
       name: item.title,
       poster: item.poster,
     }));
-    if (catalog.length > 0) {
-      cache.set(cacheKey, catalog, 60 * 60 * 1000);
-    }
     return catalog;
   }
 
@@ -172,19 +163,12 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
     config: UserConfig,
   ): Promise<Stream[]> {
     try {
-      const { title, type, id, season } = content;
+      const { title, id } = content;
       this.logger.log(`Stream | ${title} ${id}`);
       const mkvdramaId = content.mkvdramaId;
       if (!mkvdramaId) return [];
 
       const episode = content.episode ?? 1;
-      const configHash = hashMD5(
-        `${config.tbKey}:${config.mfpUrl}:${config.mfpPass}:${config.ip}`,
-      );
-      const streamKey = `streams:${type}:${configHash}:${this.name}:${id}:${season}:${episode}`;
-      const cacheStreams: Stream[] | null = cache.get(streamKey);
-      if (cacheStreams) return cacheStreams;
-
       const dbStreams = await StreamService.getDbStreams(
         `${this.name}:${mkvdramaId}`,
         1,
@@ -193,7 +177,6 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
         config,
       );
       if (dbStreams.length > 0) {
-        cache.set(streamKey, dbStreams, TTL_MS.stream);
         return dbStreams;
       }
 
@@ -225,7 +208,11 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
         },
       ];
     } catch (error) {
-      handleError(error, this.logger, `Fail getStreams ${content.title}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Fail getStreams ${content.title}`,
+      );
       return [];
     }
   }
@@ -264,7 +251,7 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
         })
         .filter((item) => item.id && item.title && item.url);
     } catch (error) {
-      handleError(error, this.logger, `getItems (${url})`);
+      handleProviderError(error, this.logger, `getItems (${url})`);
       return [];
     }
   }
@@ -378,7 +365,7 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
         password,
       };
     } catch (error) {
-      handleError(error, this.logger, `getDetailAndEpisodes failed`);
+      handleProviderError(error, this.logger, `getDetailAndEpisodes failed`);
       return null;
     }
   }
@@ -549,7 +536,11 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
             urls.push(redirectedUrl);
           }
         } catch (error) {
-          handleError(error, this.logger, `Fail getUrls from container`);
+          handleProviderError(
+            error,
+            this.logger,
+            `Fail getUrls from container`,
+          );
           await ntfy(
             "yastream viewcrate/filecrypt failed",
             `${redirectedUrl}`,
@@ -596,6 +587,11 @@ export class MkvdramaScraper extends BaseProvider implements MkvdramaJobRunner {
   }
 
   async _fetchDirect(url: string): Promise<string | null> {
-    return await axiosGet<string>(url);
+    const list = /\/(?:titles|search)\?/.test(url);
+    return await axiosGet<string>(
+      url,
+      undefined,
+      list ? 15 * 60_000 : undefined,
+    );
   }
 }

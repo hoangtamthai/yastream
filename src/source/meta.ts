@@ -6,6 +6,8 @@ export interface ContentDetail extends ContentId {
   id: string;
   title: string;
   altTitle?: string;
+  originalLanguage?: string;
+  originCountries?: string[];
   overview?: string;
   year: number;
   type: ContentType;

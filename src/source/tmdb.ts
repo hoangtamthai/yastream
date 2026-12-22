@@ -1,10 +1,14 @@
 import { ContentType } from "@stremio-addon/sdk";
 import { AxiosRequestConfig } from "axios";
 import { axiosGet } from "../utils/axios.js";
+import { cache, cacheEvent, TTL_MS } from "../utils/cache.js";
+import { createSingleflight } from "../utils/concurrency.js";
+import { hashSHA256 } from "../utils/crypto.js";
+import { markIncomplete, operationSignal } from "../utils/operation.js";
 import { TMDB_HOST } from "../utils/constant.js";
 import { ENV } from "../utils/env.js";
 import { handleError, TmdbError } from "../utils/error.js";
-import { extractTitle, safeParseYear } from "../utils/format.js";
+import { extractTitle, normalize, safeParseYear } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
 import { sanitizeUrl } from "../utils/logger.js";
 import { getProxyUrl } from "../utils/proxy/proxy.js";
@@ -30,7 +34,9 @@ export interface TmdbTvImagesExternalId extends TmdbTvResult {
 
 export interface TmdbTvResult {
   id: number;
-  imdb_id?: string;
+  imdb_id?: string | null;
+  original_language?: string;
+  origin_country?: string[];
   name: string;
   original_name: string;
   overview: string;
@@ -47,7 +53,7 @@ interface TmdbTvImage {
   aspect_ratio: number;
   height: number;
   iso_3166_1: string;
-  iso_639_1: string;
+  iso_639_1: string | null;
   file_path: string;
   vote_average: number;
   vote_count: number;
@@ -69,7 +75,9 @@ interface TmdbExternalID {
 
 export interface TmdbMovieResult {
   id: number;
-  imdb_id?: string;
+  imdb_id?: string | null;
+  original_language?: string;
+  origin_country?: string[];
   title: string;
   original_title: string;
   overview: string;
@@ -85,187 +93,397 @@ interface TmdbSearchResponse<T> {
 const IMDB_ID_REGEX = /^tt\d+$/;
 const NUMERIC_ID_REGEX = /^\d+$/;
 
+type Media = "movie" | "series";
+type RecordData = TmdbMovieImagesExternalId | TmdbTvImagesExternalId;
+type Mapping = { imdbId?: string; tvdbId?: number };
+type Images = {
+  secure_base_url: string;
+  poster_sizes: string[];
+  logo_sizes: string[];
+  backdrop_sizes: string[];
+};
+const language = "en-US";
+const once = createSingleflight((key) => cacheEvent(key, "shared"));
+const media = (type: ContentType): Media =>
+  type === "series" ? "series" : "movie";
+const path = (type: ContentType) => (type === "series" ? "tv" : "movie");
+const keyFor = (type: ContentType, id: string | number) =>
+  `tmdb:${language}:${media(type)}:${id}`;
+
+function shared<T>(key: string, load: () => Promise<T>) {
+  return operationSignal() ? load() : once(key, load);
+}
+
+function chooseCandidate(
+  candidates: ContentDetail[],
+  title: string,
+  year?: number,
+  country?: string,
+) {
+  const rank = (item: ContentDetail) =>
+    (year && item.year ? Math.abs(year - item.year) * 2 : year ? 4 : 0) +
+    (country && !item.originCountries?.includes(country) ? 1 : 0);
+  const plausible = candidates
+    .filter((item) => !year || !item.year || Math.abs(year - item.year) <= 1)
+    .sort((a, b) => rank(a) - rank(b));
+  if (!plausible.length) return null;
+  try {
+    const [match] = matchTitle(plausible, title, year);
+    if (!match) return null;
+    const query = normalize(title);
+    const exact = (item: ContentDetail) =>
+      [item.title, item.altTitle].some((t) => t && normalize(t) === query);
+    // Never persist an arbitrary remake when date and origin cannot disambiguate it.
+    if (
+      exact(match) &&
+      plausible.some(
+        (other) =>
+          other !== match &&
+          other.tmdbId !== match.tmdbId &&
+          rank(other) === rank(match) &&
+          exact(other),
+      )
+    )
+      return null;
+    return match;
+  } catch {
+    return null;
+  }
+}
+
 class TMDBService extends BaseMeta {
   private apiKey: string = ENV.TMDB_API_KEY;
   private baseUrl: string = `https://${TMDB_HOST}/3`;
-  private imageUrl: string = "https://image.tmdb.org";
+  private images: Images = {
+    secure_base_url: "https://image.tmdb.org/t/p/",
+    poster_sizes: ["w500"],
+    logo_sizes: ["w500"],
+    backdrop_sizes: ["w780"],
+  };
+  private configUntil = 0;
 
-  private buildPosterUrl(path?: string | null, size = "w500"): string {
-    return path ? `${this.imageUrl}/t/p/${size}${path}` : "";
+  async warmConfiguration() {
+    if (this.configUntil > Date.now()) return;
+    await shared("tmdb:configuration", async () => {
+      const { images } = await this._getRequest<{ images: Images }>(
+        "/configuration",
+      );
+      if (
+        !images?.secure_base_url?.startsWith("https://") ||
+        ![images.poster_sizes, images.logo_sizes, images.backdrop_sizes].every(
+          (list) => Array.isArray(list) && list.length,
+        )
+      )
+        return;
+      this.images = images;
+      this.configUntil = Date.now() + 7 * TTL_MS.content;
+    });
   }
 
-  private mapTmdbRecord(
-    record: TmdbMovieImagesExternalId | TmdbTvImagesExternalId,
-    type: "movie" | "series",
-    imdbIdOverride?: string,
-  ): ContentDetail {
-    const isSeries = type === "series";
-    const title = isSeries
-      ? (record as TmdbTvResult).name
-      : (record as TmdbMovieResult).title;
-    const dateStr = isSeries
-      ? (record as TmdbTvResult).first_air_date
-      : (record as TmdbMovieResult).release_date;
+  private image(
+    file: string | null | undefined,
+    kind: "poster" | "logo" | "backdrop",
+  ): string {
+    if (!file?.startsWith("/")) return "";
+    const sizes = this.images[`${kind}_sizes`];
+    const preferred = kind === "backdrop" ? "w780" : "w500";
+    const size = sizes.includes(preferred)
+      ? preferred
+      : sizes.includes("original")
+        ? "original"
+        : sizes[0];
+    return `${this.images.secure_base_url.replace(/\/$/, "")}/${size}${file}`;
+  }
 
-    const content: ContentDetail = {
-      id: imdbIdOverride ?? record.id.toString(),
-      title,
-      overview: record.overview,
-      thumbnail: this.buildPosterUrl(record.poster_path),
-      year: safeParseYear(dateStr),
+  private mapTmdbRecord(record: RecordData, type: Media): ContentDetail {
+    const title = "name" in record ? record.name : record.title;
+    const alternate =
+      "name" in record ? record.original_name : record.original_title;
+    const date = "name" in record ? record.first_air_date : record.release_date;
+    const detail: ContentDetail = {
+      id: String(record.id),
       type,
+      title: title || alternate,
+      overview: record.overview,
+      year: safeParseYear(date, 0),
       tmdbId: record.id,
+      thumbnail: this.image(record.poster_path, "poster"),
     };
-
-    const resolvedImdbId =
-      imdbIdOverride ?? record.external_ids?.imdb_id ?? record.imdb_id;
-    if (resolvedImdbId) content.imdbId = resolvedImdbId;
-    if (record.external_ids?.tvdb_id) {
-      content.tvdbId = record.external_ids.tvdb_id;
-    }
-
-    const { logo, background } = this.extractLogoAndBackground(record.images);
-    if (logo) content.logo = logo;
-    if (background) {
-      content.background = background;
-    } else if (record.backdrop_path) {
-      content.background = this.buildPosterUrl(record.backdrop_path);
-    }
-
-    return content;
+    if (alternate && alternate !== title) detail.altTitle = alternate;
+    if (record.original_language)
+      detail.originalLanguage = record.original_language;
+    if (record.origin_country) detail.originCountries = record.origin_country;
+    const imdb = record.external_ids?.imdb_id ?? record.imdb_id;
+    if (imdb && IMDB_ID_REGEX.test(imdb)) detail.imdbId = imdb;
+    if (record.external_ids?.tvdb_id && type === "series")
+      detail.tvdbId = record.external_ids.tvdb_id;
+    const pick = (items: TmdbTvImage[] = []) => {
+      for (const lang of ["en", record.original_language, null]) {
+        const image = items.find((item) => item.iso_639_1 === lang);
+        if (image?.file_path) return image.file_path;
+      }
+      return items[0]?.file_path;
+    };
+    const logo = this.image(pick(record.images?.logos), "logo");
+    const background = this.image(
+      pick(record.images?.backdrops) || record.backdrop_path,
+      "backdrop",
+    );
+    if (logo) detail.logo = logo;
+    if (background) detail.background = background;
+    return detail;
   }
 
-  // Search
-  async searchDetail(
+  private remember(detail: ContentDetail, full = false) {
+    const key = keyFor(detail.type, detail.tmdbId!);
+    if (detail.imdbId || detail.tvdbId)
+      this.saveIds(detail.type, detail.tmdbId!, detail);
+    cache.set(key, detail, TTL_MS.content);
+    if (full) cache.set(`${key}:full`, detail, TTL_MS.content);
+    return detail;
+  }
+
+  private saveIds(
+    type: ContentType,
+    id: number,
+    found: Mapping,
+    confirmed = false,
+  ) {
+    const key = keyFor(type, id);
+    const ids = { ...cache.get<Mapping>(`${key}:ids`) };
+    if (found.imdbId) {
+      ids.imdbId = found.imdbId;
+      cache.set(keyFor(type, found.imdbId), id, TTL_MS.content);
+    }
+    if (found.tvdbId && type === "series") {
+      ids.tvdbId = found.tvdbId;
+      cache.set(keyFor(type, `tvdb:${found.tvdbId}`), id, TTL_MS.content);
+    }
+    if (ids.imdbId || ids.tvdbId) cache.set(`${key}:ids`, ids, TTL_MS.content);
+    if (!ids.imdbId && confirmed) cache.set(`${key}:no-imdb`, true, 5 * 60_000);
+    return ids;
+  }
+
+  cachedPreview(id: number, type: ContentType): ContentDetail | null {
+    const key = keyFor(type, id);
+    const preview = cache.get<ContentDetail>(key);
+    return preview ? { ...preview, ...cache.get<Mapping>(`${key}:ids`) } : null;
+  }
+
+  cachedIds(id: number, type: ContentType) {
+    return cache.get<Mapping>(`${keyFor(type, id)}:ids`);
+  }
+
+  async externalIds(id: number, type: ContentType): Promise<Mapping | null> {
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    const key = keyFor(type, id);
+    const saved = this.cachedIds(id, type);
+    if (saved?.imdbId || cache.get(`${key}:no-imdb`)) return saved ?? {};
+    return shared(`${key}:ids`, async () => {
+      try {
+        const result = await this._getRequest<TmdbExternalID>(
+          `/${path(type)}/${id}/external_ids`,
+        );
+        if (result.id !== id || !("imdb_id" in result)) return null;
+        const ids: Mapping = {};
+        if (result.imdb_id && IMDB_ID_REGEX.test(result.imdb_id))
+          ids.imdbId = result.imdb_id;
+        if (type === "series" && result.tvdb_id) ids.tvdbId = result.tvdb_id;
+        return this.saveIds(type, id, ids, true);
+      } catch (error) {
+        handleError(error, this.logger, "External IDs");
+        return null;
+      }
+    });
+  }
+
+  // Search results already contain titles, dates, descriptions and basic art.
+  async searchPreview(
     search: string,
     type: ContentType,
     year?: number,
+    country?: string,
   ): Promise<ContentDetail | null> {
     const extracted = extractTitle(search);
-    const season = extracted.season || 1;
-    const query = extracted.title;
-    const searchYear = season === 1 ? extracted.year || year : undefined;
-    return this.searchTypedDetail(
-      query,
-      type === "series" ? "series" : "movie",
-      searchYear,
+    const title = extracted.title.trim();
+    const normalized = normalize(title);
+    if (!normalized || /^(?:19|20)\d\d$/.test(normalized)) return null;
+    const premiere =
+      type === "series" && (extracted.season ?? 1) > 1
+        ? undefined
+        : safeParseYear(extracted.year ?? year, 0) || undefined;
+    const key = keyFor(
+      type,
+      `search:${hashSHA256(JSON.stringify([normalized, premiere, country]))}`,
+    );
+    const id = cache.get<number>(key);
+    if (id === 0) return null;
+    const cached = id && this.cachedPreview(id, type);
+    if (cached) return cached;
+    return shared(key, async () => {
+      try {
+        const searchOnce = async (filter?: number) => {
+          const params: Record<string, string> = { query: title, language };
+          if (filter)
+            params[
+              type === "series" ? "first_air_date_year" : "primary_release_year"
+            ] = String(filter);
+          const data = await this._getRequest<TmdbSearchResponse<RecordData>>(
+            `/search/${path(type)}`,
+            params,
+          );
+          if (!Array.isArray(data.results))
+            throw new TmdbError("Invalid search");
+          const candidates = data.results
+            .filter(
+              (item) =>
+                item.id &&
+                ("name" in item
+                  ? item.name || item.original_name
+                  : item.title || item.original_title),
+            )
+            .map((item) => this.mapTmdbRecord(item, media(type)));
+          return chooseCandidate(candidates, title, premiere, country);
+        };
+        let found = await searchOnce(premiere);
+        if (!found && premiere) found = await searchOnce();
+        cache.set(key, found?.tmdbId ?? 0, found ? TTL_MS.content : 60_000);
+        if (!found) return null;
+        return this.remember({
+          ...found,
+          ...this.cachedIds(found.tmdbId!, type),
+        });
+      } catch (error) {
+        markIncomplete();
+        handleError(error, this.logger, `Search ${type}`);
+        return null;
+      }
+    });
+  }
+
+  async searchDetail(search: string, type: ContentType, year?: number) {
+    const preview = await this.searchPreview(search, type, year);
+    if (!preview) return null;
+    return (await this.getDetailTmdb(String(preview.tmdbId), type)) ?? preview;
+  }
+
+  findDetailImdb(id: string, type: ContentType) {
+    return this.find(id, type, "imdb_id");
+  }
+
+  findDetailTvdb(id: string, type: ContentType) {
+    return this.find(id, type, "tvdb_id");
+  }
+
+  private async find(
+    id: string,
+    type: ContentType,
+    source: "imdb_id" | "tvdb_id",
+  ): Promise<ContentDetail | null> {
+    const imdb = source === "imdb_id";
+    if (
+      imdb
+        ? !IMDB_ID_REGEX.test(id)
+        : type !== "series" || !NUMERIC_ID_REGEX.test(id)
+    )
+      return null;
+    const key = keyFor(type, imdb ? id : `tvdb:${id}`);
+    const mapped = cache.get<number>(key);
+    if (mapped === 0) return null;
+    const cached = mapped && this.cachedPreview(mapped, type);
+    if (cached) return { ...cached, id };
+    return shared(key, async () => {
+      try {
+        const response = await this._getRequest<TmdbFindResponse>(
+          `/find/${id}`,
+          { external_source: source, language },
+        );
+        const list =
+          type === "series" ? response.tv_results : response.movie_results;
+        const record = list?.[0];
+        if (!record?.id) {
+          if (Array.isArray(list) && !list.length) cache.set(key, 0, 60_000);
+          return null;
+        }
+        const detail = this.mapTmdbRecord(record, media(type));
+        if (imdb) detail.imdbId = id;
+        else detail.tvdbId = Number(id);
+        this.remember(detail);
+        return { ...detail, id };
+      } catch (error) {
+        handleError(error, this.logger, `Find ${type}`);
+        return null;
+      }
+    });
+  }
+
+  async getDetailTmdb(
+    id: string,
+    type: ContentType,
+    mode: "basic" | "full" = "full",
+  ): Promise<ContentDetail | null> {
+    if (!NUMERIC_ID_REGEX.test(id)) return null;
+    const key = keyFor(type, id);
+    const full = cache.get<ContentDetail>(`${key}:full`);
+    if (full) return { ...full, ...this.cachedIds(Number(id), type) };
+    const preview = this.cachedPreview(Number(id), type);
+    if (mode === "basic" && preview) return preview;
+    return shared(`${key}:${mode}`, async () => {
+      try {
+        const params: Record<string, string> = { language };
+        const known = this.cachedIds(Number(id), type);
+        if (mode === "full") {
+          params.append_to_response =
+            type === "series" && !known?.imdbId
+              ? "images,external_ids"
+              : "images";
+          params.include_image_language = [
+            ...new Set(
+              ["en", preview?.originalLanguage, "null"].filter(Boolean),
+            ),
+          ].join(",");
+        }
+        const data = await this._getRequest<RecordData>(
+          `/${path(type)}/${id}`,
+          params,
+        );
+        if (!data.id || data.id !== Number(id)) return null;
+        const detail = { ...known, ...this.mapTmdbRecord(data, media(type)) };
+        if (
+          !detail.imdbId &&
+          (data.external_ids?.imdb_id === null ||
+            (type === "movie" && data.imdb_id === null))
+        ) {
+          this.saveIds(type, data.id, detail, true);
+        }
+        return this.remember(detail, mode === "full" && !!data.images);
+      } catch (error) {
+        handleError(error, this.logger, `Get ${type} details`);
+        return null;
+      }
+    });
+  }
+
+  async changes(type: Media, page: number) {
+    return this._getRequest<{ results: { id: number }[]; total_pages: number }>(
+      `/${path(type)}/changes`,
+      { page: String(page) },
     );
   }
 
-  private async searchTypedDetail(
-    title: string,
-    type: "movie" | "series",
-    year?: number,
-  ): Promise<ContentDetail | null> {
-    try {
-      const endpoint = type === "series" ? "/search/tv" : "/search/movie";
-      const matchFromSearch = async (searchYear?: number) => {
-        const params: Record<string, any> = searchYear
-          ? { query: title, year: searchYear }
-          : { query: title };
-        const response = await this._getRequest<
-          TmdbSearchResponse<TmdbMovieResult | TmdbTvResult>
-        >(endpoint, params);
-        const candidates = (response.results ?? []).map((item) =>
-          this.mapTmdbRecord(item, type),
-        );
-        if (candidates.length === 0) return null;
-        try {
-          const [matched] = matchTitle<ContentDetail>(candidates, title, year);
-          return matched ?? null;
-        } catch {
-          return null;
-        }
-      };
-
-      let matched = await matchFromSearch(year);
-      if (!matched && year !== undefined) {
-        // Retry once without strict year filter for ±1 year mismatches
-        matched = await matchFromSearch(undefined);
-      }
-      if (!matched) return null;
-
-      this.logger.log(
-        `Found | ${matched.title} ${matched.year} ${matched.imdbId || ""}`,
-      );
-      return await this.getDetailTmdb(matched.id, type);
-    } catch (error) {
-      handleError(error, this.logger, `Search ${type}`);
-      return null;
-    }
-  }
-
-  // Find IMDB
-  async findDetailImdb(
-    imdbId: string,
-    type: ContentType,
-  ): Promise<ContentDetail | null> {
-    if (!IMDB_ID_REGEX.test(imdbId)) return null;
-    const resolvedType = type === "series" ? "series" : "movie";
-    try {
-      const response: TmdbFindResponse = await this._getRequest(
-        `/find/${encodeURIComponent(imdbId)}`,
-        { external_source: "imdb_id" },
-      );
-      const record =
-        resolvedType === "series"
-          ? response.tv_results?.[0]
-          : response.movie_results?.[0];
-      if (!record) return null;
-      return this.mapTmdbRecord(record, resolvedType, imdbId);
-    } catch (error) {
-      handleError(error, this.logger, `Find ${resolvedType}`);
-      return null;
-    }
-  }
-
-  // Get TMDB
-  async getDetailTmdb(
-    tmdbId: string,
-    type: ContentType,
-  ): Promise<ContentDetail | null> {
-    if (!NUMERIC_ID_REGEX.test(tmdbId)) return null;
-    const resolvedType = type === "series" ? "series" : "movie";
-    this.logger.debug(`ID ${tmdbId}`);
-    try {
-      const path =
-        resolvedType === "series"
-          ? `/tv/${encodeURIComponent(tmdbId)}`
-          : `/movie/${encodeURIComponent(tmdbId)}`;
-      const record = await this._getRequest<
-        TmdbMovieImagesExternalId | TmdbTvImagesExternalId
-      >(`${path}?append_to_response=images,external_ids`);
-      if (!record) return null;
-      return this.mapTmdbRecord(record, resolvedType);
-    } catch (error) {
-      handleError(error, this.logger, `Get ${resolvedType} details error`);
-      return null;
-    }
-  }
-
-  extractLogoAndBackground(images?: TmdbTvImages) {
-    if (!images) return { logo: "", background: "" };
-    const logos = images.logos ?? [];
-    const backdrops = images.backdrops ?? [];
-    const logoPath =
-      logos.find((logo) => logo.iso_639_1 === "en")?.file_path ||
-      logos[0]?.file_path ||
-      "";
-    const backdropPath =
-      backdrops.find((b) => b.iso_639_1 === "en")?.file_path ||
-      backdrops[0]?.file_path ||
-      "";
-
-    return {
-      logo: this.buildPosterUrl(logoPath, "w500"),
-      background: this.buildPosterUrl(backdropPath, "original"),
-    };
+  invalidate(id: number, type: Media) {
+    const key = keyFor(type, id);
+    const ids = this.cachedIds(id, type);
+    if (ids?.imdbId) cache.delete(keyFor(type, ids.imdbId));
+    if (ids?.tvdbId) cache.delete(keyFor(type, `tvdb:${ids.tvdbId}`));
+    for (const suffix of ["", ":full", ":ids", ":no-imdb"])
+      cache.delete(key + suffix);
   }
 
   // Request with auth
   private async _getRequest<T>(
     endpoint: string,
-    params: Record<string, any> = {},
+    params: Record<string, string> = {},
   ): Promise<T> {
     const queryParams = new URLSearchParams(params);
     let url = `${this.baseUrl}${endpoint}`;
@@ -281,7 +499,8 @@ class TMDBService extends BaseMeta {
       },
     };
     this.logger.log(`GET | ${sanitizeUrl(url)}`);
-    const data = await axiosGet<T>(url, config);
+    // Cache typed, reusable fields once. Avoid retaining raw images/search payloads too.
+    const data = await axiosGet<T>(url, config, 0);
     if (!data) {
       throw new TmdbError(`Not found data ${sanitizeUrl(url)}`);
     }

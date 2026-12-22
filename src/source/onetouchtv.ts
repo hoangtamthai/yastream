@@ -8,33 +8,34 @@ import {
   Subtitle,
 } from "@stremio-addon/sdk";
 import { uuidv7 } from "uuidv7";
-import { upsertProviderContent } from "../db/queries.js";
 import { SubtitleInsert } from "../db/schema/subtitle.js";
 import { Prefix, UserConfig } from "../lib/manifest.js";
 import ProviderService from "../service/provider/provider-service.js";
 import SubtitleService from "../service/resource/subtitle-service.js";
 import { axiosGet } from "../utils/axios.js";
-import { cache, TTL_MS } from "../utils/cache.js";
-import { mapWithConcurrency } from "../utils/concurrency.js";
+import { TTL_MS } from "../utils/cache.js";
+import { buildCatalogPage } from "../service/provider/catalog.js";
 import { ENV } from "../utils/env.js";
 import {
-  handleError,
+  handleProviderError,
   MatchingError,
   OnetouchDetailError,
   OnetouchEpisodeError,
   OnetouchSearchError,
 } from "../utils/error.js";
-import {
-  extractTitle,
-  formatStreamTitle,
-  safeParseYear,
-} from "../utils/format.js";
+import { formatStreamTitle, safeParseYear } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
-import { probeStreamInfo, sanitizeRequestHeaders } from "../utils/info.js";
+import { confirmedMiss, markIncomplete } from "../utils/operation.js";
+import {
+  headerKey,
+  optionalStreamInfo,
+  Playlist,
+  sanitizeRequestHeaders,
+} from "../utils/info.js";
 import { CountryCode, iso639FromCountryCode } from "../utils/language.js";
 import { isSafePublicUrl } from "../utils/url-validation.js";
 import { ContentDetail } from "./meta.js";
-import { BaseProvider } from "./provider.js";
+import { BaseProvider, DeferCatalog } from "./provider.js";
 import { tmdb } from "./tmdb.js";
 
 interface OnetouchtvTop {
@@ -169,9 +170,14 @@ export class OnetouchtvScrapper extends BaseProvider {
   );
   private onetouchTmdb = new Map([["172390-climax-2026", "241860"]]);
 
+  getKnownTmdbId(id: string) {
+    return this.onetouchTmdb.get(id);
+  }
+
   async searchCatalog(
     args: CatalogHandlerArgs,
     config: UserConfig,
+    defer?: DeferCatalog,
   ): Promise<MetaPreview[]> {
     try {
       const { type, extra } = args;
@@ -184,30 +190,29 @@ export class OnetouchtvScrapper extends BaseProvider {
         undefined,
         false,
       );
-      return await mapWithConcurrency(searchResults.result, 5, async (item) => {
-        const tmdbIdOverride = this.onetouchTmdb.get(item.id);
-        const { title, year } = extractTitle(item.title);
-        const tmdbDetail = tmdbIdOverride
-          ? await tmdb.getDetailTmdb(tmdbIdOverride, type)
-          : await tmdb.searchDetail(title, type, year);
-        return ProviderService.buildCatalogPreview(
-          {
-            provider: this.name,
-            externalId: item.id,
-            prefix: Prefix.ONETOUCHTV,
-            title: item.title,
-            type,
-            sitePoster: fixOnetouchImage(item.image),
-            year: safeParseYear(item.year),
-            tmdbDetail,
-            ...(tmdbIdOverride ? { tmdbIdOverride } : {}),
-            saveToDb: false,
-          },
-          config,
-        );
-      });
+      return await buildCatalogPage(
+        searchResults.result.map((item) => ({
+          provider: this.name,
+          externalId: item.id,
+          prefix: Prefix.ONETOUCHTV,
+          title: item.title,
+          type,
+          sitePoster: fixOnetouchImage(item.image),
+          year: safeParseYear(item.year, 0),
+          country: item.country,
+          tmdbIdOverride: this.getKnownTmdbId(item.id),
+          saveToDb: false,
+          includeBackground: false,
+        })),
+        config,
+        defer,
+      );
     } catch (error) {
-      handleError(error, this.logger, `Failed to search ${args.extra.search}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Failed to search ${args.extra.search}`,
+      );
       return [];
     }
   }
@@ -215,6 +220,7 @@ export class OnetouchtvScrapper extends BaseProvider {
   async getCatalog(
     args: CatalogHandlerArgs,
     config: UserConfig,
+    defer?: DeferCatalog,
   ): Promise<MetaPreview[]> {
     try {
       const { id, type, extra } = args;
@@ -226,12 +232,20 @@ export class OnetouchtvScrapper extends BaseProvider {
       if (catalogType === ONETOUCHTV_CATALOG["Popular"]) {
         const topUrl = `${this.baseUrl}/vod/top`;
         this.logger.log(`GET catalog | ${topUrl}`);
-        const data = await axiosGet<OnetouchtvTop>(topUrl);
+        const data = await axiosGet<OnetouchtvTop>(
+          topUrl,
+          undefined,
+          15 * 60_000,
+        );
         filteredData = data?.result?.day ?? [];
       } else {
         const url = `${this.baseUrl}/vod/home`;
         this.logger.log(`GET catalog | ${url}`);
-        const data = await axiosGet<OnetouchtvHome>(url);
+        const data = await axiosGet<OnetouchtvHome>(
+          url,
+          undefined,
+          15 * 60_000,
+        );
         filteredData = (data?.result?.recents ?? []).filter(
           (item) => item.country === catalogType,
         );
@@ -243,31 +257,29 @@ export class OnetouchtvScrapper extends BaseProvider {
       }
       if (filteredData.length === 0) return [];
 
-      return await mapWithConcurrency(filteredData, 5, async (item) => {
-        const tmdbIdOverride = this.onetouchTmdb.get(item.id);
-        const { title, year } = extractTitle(item.title);
-        const tmdbDetail = tmdbIdOverride
-          ? await tmdb.getDetailTmdb(tmdbIdOverride, type)
-          : await tmdb.searchDetail(title, type, year);
-        return ProviderService.buildCatalogPreview(
-          {
-            provider: this.name,
-            externalId: item.id,
-            prefix: Prefix.ONETOUCHTV,
-            title: item.title,
-            type,
-            sitePoster: fixOnetouchImage(item.image),
-            year: safeParseYear(item.year),
-            tmdbDetail,
-            ...(tmdbIdOverride ? { tmdbIdOverride } : {}),
-            saveToDb: true,
-            includeBackground: true,
-          },
-          config,
-        );
-      });
+      return await buildCatalogPage(
+        filteredData.map((item) => ({
+          provider: this.name,
+          externalId: item.id,
+          prefix: Prefix.ONETOUCHTV,
+          title: item.title,
+          type,
+          sitePoster: fixOnetouchImage(item.image),
+          year: safeParseYear(item.year, 0),
+          country: item.country,
+          tmdbIdOverride: this.getKnownTmdbId(item.id),
+          saveToDb: true,
+          includeBackground: true,
+        })),
+        config,
+        defer,
+      );
     } catch (error) {
-      handleError(error, this.logger, `Failed to get catalog ${args.id}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Failed to get catalog ${args.id}`,
+      );
       return [];
     }
   }
@@ -278,21 +290,28 @@ export class OnetouchtvScrapper extends BaseProvider {
   ): Promise<MetaDetail | null> {
     try {
       const targetId = content.onetouchtvId || content.id;
-      const detail = (await this.getDetail(targetId, type)).result;
+      const knownId =
+        this.getKnownTmdbId(targetId) ?? content.tmdbId?.toString();
+      const [response, known] = await Promise.all([
+        this.getDetail(targetId, type),
+        knownId ? tmdb.getDetailTmdb(knownId, type) : null,
+      ]);
+      const detail = response.result;
       if (!detail) return null;
 
       let year = safeParseYear(detail.year);
       let releaseDate = `${year}-01-01T00:00:00.000Z`;
 
-      const tmdbDetail = await tmdb.searchDetail(detail.title, type);
-      let contentId: string | null = null;
+      const tmdbDetail = knownId
+        ? known
+        : await tmdb.searchDetail(
+            detail.title,
+            type,
+            safeParseYear(detail.year, 0),
+          );
       if (tmdbDetail) {
-        detail.description = tmdbDetail.overview || detail.description;
-        year = tmdbDetail.year;
+        year = tmdbDetail.year || year;
         releaseDate = `${year}-01-01T00:00:00.000Z`;
-        if (ENV.DATABASE_ENABLED) {
-          contentId = await ProviderService.saveContentByTmdb(tmdbDetail, type);
-        }
       }
 
       const image = fixOnetouchImage(detail.image);
@@ -317,30 +336,33 @@ export class OnetouchtvScrapper extends BaseProvider {
         id: metaId,
         type,
         name: detail.title,
+        logo: tmdbDetail?.logo ?? "",
         poster: image,
         background,
-        description: detail.description,
+        description: tmdbDetail?.overview || detail.description,
         released: releaseDate,
         genres: detail.genres,
         videos,
       };
 
       if (ENV.DATABASE_ENABLED) {
-        await upsertProviderContent({
-          id: metaId,
-          contentId,
-          title: detail.title,
-          ttl: null,
-          provider: this.name,
-          externalId: detail.id,
-          image,
-          year,
-          type,
-        });
+        ProviderService.saveMetadata(
+          {
+            id: metaId,
+            title: detail.title,
+            ttl: null,
+            provider: this.name,
+            externalId: detail.id,
+            image,
+            year,
+            type,
+          },
+          tmdbDetail,
+        );
       }
       return meta;
     } catch (error) {
-      handleError(
+      handleProviderError(
         error,
         this.logger,
         `Failed to get meta for ${content.title}`,
@@ -366,12 +388,8 @@ export class OnetouchtvScrapper extends BaseProvider {
   ): Promise<Stream[]> {
     this.logger.log(`Stream | ${content.title} ${content.id}`);
     try {
-      const { title, type, year, season, episode, id } = content;
+      const { title, type, year, season, episode } = content;
       let onetouchtvId = content.onetouchtvId;
-      const streamKey = `streams:${type}:${this.name}:${id}:${season}:${episode}:${config.info}`;
-      const cacheStreams = cache.get(streamKey);
-      if (cacheStreams) return cacheStreams;
-
       let detail: OnetouchtvDetail | null = null;
       if (onetouchtvId) {
         detail = await this.getDetail(onetouchtvId, type);
@@ -384,14 +402,7 @@ export class OnetouchtvScrapper extends BaseProvider {
       }
       if (!detail?.result) return [];
 
-      // Sync DB asynchronously so it never blocks stream response latency
-      void ProviderService.syncContentAndProvider(
-        content,
-        onetouchtvId.toString(),
-        this.name,
-      ).catch((err) => {
-        handleError(err, this.logger, `Failed DB sync ${onetouchtvId}`);
-      });
+      ProviderService.enqueueSync(content, onetouchtvId, this.name, "content");
 
       const episodes = detail.result.episodes ?? [];
       const identifier = episodes[0]?.identifier;
@@ -406,9 +417,10 @@ export class OnetouchtvScrapper extends BaseProvider {
       const settled = await Promise.allSettled(
         sources.map(async (source, index) => {
           const headers = sanitizeRequestHeaders(source.headers);
-          const { url } = await this.getFinalPlaylist(source.url, headers);
+          const snapshot = await this.getFinalPlaylist(source.url, headers);
+          const { url } = snapshot;
           const info = config.info
-            ? await probeStreamInfo(url, headers)
+            ? optionalStreamInfo(url, headers, snapshot)
             : undefined;
           const formatTitle = formatStreamTitle(
             detail.result.title,
@@ -432,16 +444,21 @@ export class OnetouchtvScrapper extends BaseProvider {
         }),
       );
 
+      if (settled.some((result) => result.status === "rejected"))
+        markIncomplete();
       const streams = settled
-        .filter((r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled")
+        .filter(
+          (r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled",
+        )
         .map((r) => r.value);
 
-      if (streams.length > 0) {
-        cache.set(streamKey, streams, TTL_MS.stream);
-      }
       return streams;
     } catch (error) {
-      handleError(error, this.logger, `Fail to get streams ${content.title}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Fail to get streams ${content.title}`,
+      );
       return [];
     }
   }
@@ -449,7 +466,9 @@ export class OnetouchtvScrapper extends BaseProvider {
   async getFinalPlaylist(
     url: string,
     headers?: Record<string, string>,
-  ): Promise<{ playlist: string | null; url: string }> {
+  ): Promise<Playlist & { url: string }> {
+    const signature = headerKey(headers);
+    let fetchedUrl = "";
     if (url.includes("m3u8")) {
       let playlistUrl = url;
       let playlist: string | null = null;
@@ -457,10 +476,16 @@ export class OnetouchtvScrapper extends BaseProvider {
       const maxAttempts = 2;
       while (attempts < maxAttempts) {
         if (!isSafePublicUrl(playlistUrl)) break;
-        this.logger.log(`GET playlist | ${playlistUrl}`);
+        fetchedUrl = playlistUrl;
         playlist = await axiosGet<string>(
           playlistUrl,
-          headers ? { headers } : undefined,
+          {
+            ...(headers ? { headers } : {}),
+            responseType: "text",
+            maxContentLength: 1024 * 1024,
+            maxRedirects: 0,
+          },
+          0,
         );
         if (!playlist || !playlist.includes(ONETOUCHTV_HOST)) {
           break;
@@ -479,25 +504,20 @@ export class OnetouchtvScrapper extends BaseProvider {
           }
         }
         if (!lastStreamUrl || !isSafePublicUrl(lastStreamUrl)) break;
-        this.logger.log(`Playlist redirected to ${lastStreamUrl}`);
         playlistUrl = lastStreamUrl;
         attempts++;
       }
       if (playlist) {
-        return { playlist, url: playlistUrl };
+        return { playlist, url: playlistUrl, fetchedUrl, headerKey: signature };
       }
     }
-    return { playlist: null, url };
+    return { playlist: null, url, fetchedUrl, headerKey: signature };
   }
 
   async getSubtitles(content: ContentDetail): Promise<Subtitle[]> {
     try {
-      const { title, type, year, season, episode, id } = content;
+      const { title, type, year, season, episode } = content;
       let onetouchtvId = content.onetouchtvId;
-      const subtitleKey = `subtitles:${type}:${this.name}:${id}:${season}:${episode}`;
-      const cachedSubtitles = cache.get(subtitleKey);
-      if (cachedSubtitles) return cachedSubtitles;
-
       if (onetouchtvId) {
         const savedSubtitles = await SubtitleService.getSubtitlesFromDb(
           `${this.name}:${onetouchtvId}`,
@@ -505,7 +525,6 @@ export class OnetouchtvScrapper extends BaseProvider {
           content.episode ?? 1,
         );
         if (savedSubtitles.length > 0) {
-          cache.set(subtitleKey, savedSubtitles, TTL_MS.stream);
           return savedSubtitles;
         }
       } else {
@@ -539,7 +558,6 @@ export class OnetouchtvScrapper extends BaseProvider {
       );
 
       if (subtitles.length > 0) {
-        cache.set(subtitleKey, subtitles, TTL_MS.stream);
         if (ENV.DATABASE_ENABLED) {
           const subtitleRows: SubtitleInsert[] = subtitles.map((sub) => ({
             ...sub,
@@ -549,17 +567,25 @@ export class OnetouchtvScrapper extends BaseProvider {
             providerContentId: `${this.name}:${onetouchtvId}`,
             ttl: TTL_MS.stream,
           }));
-          await SubtitleService.syncSubtitles(
-            subtitleRows,
+          const providerId = onetouchtvId;
+          ProviderService.enqueueSync(
+            content,
+            providerId,
             this.name,
-            onetouchtvId,
-            episode,
+            "subtitles",
+            () =>
+              SubtitleService.syncSubtitles(
+                subtitleRows,
+                this.name,
+                providerId,
+                episode,
+              ),
           );
         }
       }
       return subtitles;
     } catch (error) {
-      handleError(
+      handleProviderError(
         error,
         this.logger,
         `Failed to get subtitles ${content.title}`,
@@ -576,8 +602,16 @@ export class OnetouchtvScrapper extends BaseProvider {
   ): Promise<OnetouchtvSearch> {
     const url = `${this.baseUrl}/vod/search?page=1&keyword=${encodeURIComponent(title)}`;
     this.logger.log(`GET search | ${url}`);
-    const data = await axiosGet<OnetouchtvSearch>(url);
+    const data = await axiosGet<OnetouchtvSearch>(
+      url,
+      undefined,
+      isFilter ? 0 : 15 * 60_000,
+    );
     if (!data) throw new OnetouchSearchError("Failed to get search results");
+    if (isFilter && Array.isArray(data.result) && !data.result.length) {
+      confirmedMiss();
+      return { result: [] };
+    }
     const result = data.result ?? [];
     const details = isFilter ? matchTitle(result, title, year, season) : result;
     if (!details[0]) throw new MatchingError("No matching search results");

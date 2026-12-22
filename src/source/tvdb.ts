@@ -1,5 +1,6 @@
 import { ContentType } from "@stremio-addon/sdk";
 import axios, { AxiosRequestConfig } from "axios";
+import { metrics } from "../utils/analytic/prometheus.js";
 import { axiosGet } from "../utils/axios.js";
 import { cache } from "../utils/cache.js";
 import { ENV } from "../utils/env.js";
@@ -111,12 +112,10 @@ class TVDBService extends BaseMeta {
           `/series/${encodedId}/translations/eng`,
         ),
       ]);
-      const series =
-        seriesRes.status === "fulfilled" ? seriesRes.value : null;
+      const series = seriesRes.status === "fulfilled" ? seriesRes.value : null;
       if (!series?.data) return null;
 
-      const seriesEng =
-        transRes.status === "fulfilled" ? transRes.value : null;
+      const seriesEng = transRes.status === "fulfilled" ? transRes.value : null;
       const year = safeParseYear(series.data.year);
       const engTitle = this.extractEnglishTitle(
         series.data.aliases,
@@ -181,9 +180,19 @@ class TVDBService extends BaseMeta {
           if (!token) {
             throw new TvdbError("Missing TVDB token in auth response");
           }
+          metrics.upstream?.inc({
+            service: "tvdb",
+            operation: "login",
+            outcome: "ok",
+          });
           cache.set(tvdbTokenKey, token, 28 * 24 * 60 * 60 * 1000);
           return token;
         } catch (error) {
+          metrics.upstream?.inc({
+            service: "tvdb",
+            operation: "login",
+            outcome: "failed",
+          });
           if (error instanceof TvdbError) throw error;
           handleError(error, this.logger, "Auth failed");
           throw new TvdbError("TVDB Authentication failed");

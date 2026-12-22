@@ -12,6 +12,7 @@ import { extractCount } from "../../db/query/helpers.js";
 import { SubtitleInsert } from "../../db/schema/subtitle.js";
 import { cache, TTL_MS } from "../../utils/cache.js";
 import { API, SUBTITLES } from "../../utils/constant.js";
+import { limitValidity, markIncomplete } from "../../utils/operation.js";
 import { getOrigin } from "../../utils/domain.js";
 
 class SubtitleService {
@@ -49,8 +50,9 @@ class SubtitleService {
     for (const row of rows) {
       const ttl = row.subtitle.ttl;
       const isExpired =
-        ttl !== null && row.subtitle.updatedAt.getTime() + ttl < now;
+        ttl !== null && row.subtitle.updatedAt.getTime() + ttl <= now;
       if (checkTTL && isExpired) continue;
+      if (ttl !== null) limitValidity(row.subtitle.updatedAt.getTime() + ttl);
 
       const url = row.hasSubtitle
         ? SubtitleService.getSubtitleUrl(row.subtitle.id)
@@ -62,6 +64,7 @@ class SubtitleService {
         url,
       });
     }
+    if (subtitles.length && subtitles.length !== rows.length) markIncomplete();
     return subtitles;
   }
 

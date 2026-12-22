@@ -11,18 +11,27 @@ import axios from "axios";
 import * as cheerio from "cheerio";
 import https from "node:https";
 import { Prefix, UserConfig } from "../lib/manifest.js";
-import ProviderService from "../service/provider/provider-service.js";
+import { metrics } from "../utils/analytic/prometheus.js";
+import { createSingleflight } from "../utils/concurrency.js";
+import {
+  confirmedMiss,
+  limitValidity,
+  markIncomplete,
+  operationSignal,
+  recordFailure,
+  timeRemaining,
+} from "../utils/operation.js";
+import { urlExpiry } from "../service/resource/provider-results.js";
 import { axiosGet } from "../utils/axios.js";
 import { cache, TTL_MS } from "../utils/cache.js";
-import { mapWithConcurrency } from "../utils/concurrency.js";
+import { buildCatalogPage, CatalogInput } from "../service/provider/catalog.js";
 import { KISSBAE_ORIGIN, VIDBOLT_ORIGIN } from "../utils/constant.js";
-import { handleError } from "../utils/error.js";
+import { handleProviderError } from "../utils/error.js";
 import { formatStreamTitle, safeParseYear } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
-import { probeStreamInfo } from "../utils/info.js";
+import { optionalStreamInfo } from "../utils/info.js";
 import { ContentDetail } from "./meta.js";
-import { BaseProvider } from "./provider.js";
-import { tmdb } from "./tmdb.js";
+import { BaseProvider, DeferCatalog } from "./provider.js";
 
 export function slugTmdbId(slug: string): string | null {
   return /(-\d+)$/.exec(slug)?.[1]?.slice(1) ?? null;
@@ -120,10 +129,44 @@ const BROWSER_HEADERS: Record<string, string> = {
   "Accept-Language": "en-US,en;q=0.9",
 };
 
+const once = createSingleflight();
+function share<T>(key: string, fn: () => Promise<T>) {
+  return operationSignal() ? fn() : once(key, fn);
+}
+
 const vidboltClient = axios.create({
   timeout: 15000,
   httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 10 }),
 });
+
+async function vidboltGet<T>(url: string, headers: Record<string, string>) {
+  const signal = operationSignal();
+  signal?.throwIfAborted();
+  const operation = url.includes("/api/resolve") ? "resolve" : "embed";
+  try {
+    const response = await vidboltClient.get<T>(url, {
+      headers,
+      ...(signal ? { signal } : {}),
+      timeout: Math.max(1, Math.min(15_000, timeRemaining())),
+    });
+    metrics.upstream?.inc({ service: "vidbolt", operation, outcome: "ok" });
+    return response;
+  } catch (error) {
+    const status = axios.isAxiosError(error)
+      ? error.response?.status
+      : undefined;
+    const outcome = signal?.aborted
+      ? "timeout"
+      : status === 429
+        ? "limited"
+        : status && status < 500
+          ? "unavailable"
+          : "failed";
+    metrics.upstream?.inc({ service: "vidbolt", operation, outcome });
+    recordFailure(outcome);
+    throw error;
+  }
+}
 
 export class KissbaeScraper extends BaseProvider {
   baseUrl = KISSBAE_ORIGIN;
@@ -139,6 +182,7 @@ export class KissbaeScraper extends BaseProvider {
   async searchCatalog(
     args: CatalogHandlerArgs,
     config: UserConfig,
+    defer?: DeferCatalog,
   ): Promise<MetaPreview[]> {
     try {
       const search = args.extra.search;
@@ -149,28 +193,40 @@ export class KissbaeScraper extends BaseProvider {
       const results = (data?.results ?? []).filter((item) =>
         this.matchesType(item, args.type),
       );
-      return await mapWithConcurrency(results, 5, (item) =>
-        this.toMetaPreview(
-          {
-            slug: item.slug,
-            title: item.title,
-            poster: item.posterPath,
-            year: item.year,
-          },
-          args.type,
-          config,
-          false,
+      return await buildCatalogPage(
+        results.map((item) =>
+          this.toInput(
+            {
+              slug: item.slug,
+              title: item.title,
+              poster: item.posterPath,
+              year: item.year,
+            },
+            args.type,
+            false,
+          ),
         ),
+        config,
+        defer,
       );
     } catch (error) {
-      handleError(error, this.logger, `Failed to search ${args.extra.search}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Failed to search ${args.extra.search}`,
+      );
       return [];
     }
+  }
+
+  getKnownTmdbId(id: string) {
+    return slugTmdbId(id) ?? undefined;
   }
 
   async getCatalog(
     args: CatalogHandlerArgs,
     config: UserConfig,
+    defer?: DeferCatalog,
   ): Promise<MetaPreview[]> {
     try {
       const { id, type, extra } = args;
@@ -184,11 +240,17 @@ export class KissbaeScraper extends BaseProvider {
       const html = await axiosGet<string>(url);
       if (!html) return [];
       const items = parseBrowseItems(html);
-      return await mapWithConcurrency(items, 5, (item) =>
-        this.toMetaPreview(item, type, config, true),
+      return await buildCatalogPage(
+        items.map((item) => this.toInput(item, type, true)),
+        config,
+        defer,
       );
     } catch (error) {
-      handleError(error, this.logger, `Failed to get catalog ${args.id}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Failed to get catalog ${args.id}`,
+      );
       return [];
     }
   }
@@ -229,7 +291,11 @@ export class KissbaeScraper extends BaseProvider {
       if (type === "series" && videos.length > 0) meta.videos = videos;
       return meta;
     } catch (error) {
-      handleError(error, this.logger, `Failed to get meta ${content.title}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Failed to get meta ${content.title}`,
+      );
       return null;
     }
   }
@@ -240,17 +306,19 @@ export class KissbaeScraper extends BaseProvider {
   ): Promise<Stream[]> {
     const { title, type, year, season, episode, altTitle } = content;
     try {
-      const streamKey = `streams:${type}:${this.name}:${content.id}:${season}:${episode}:${config.info}`;
-      const cached: Stream[] | null = cache.get(streamKey);
-      if (cached) return cached;
-
       // Use known tmdbId directly without extra search roundtrip
       let tmdbId: string | null =
         (content.kissbaeId ? slugTmdbId(content.kissbaeId) : null) ??
         content.tmdbId?.toString() ??
         null;
       if (!tmdbId) {
-        const found = await this.searchItem(title, type, year, season, altTitle);
+        const found = await this.searchItem(
+          title,
+          type,
+          year,
+          season,
+          altTitle,
+        );
         if (!found) return [];
         tmdbId = slugTmdbId(found.slug);
       }
@@ -267,9 +335,7 @@ export class KissbaeScraper extends BaseProvider {
 
       const settled = await Promise.allSettled(
         resolved.sources.map(async (source) => {
-          const info = config.info
-            ? await probeStreamInfo(source.url)
-            : undefined;
+          const info = config.info ? optionalStreamInfo(source.url) : undefined;
           const formatTitle = formatStreamTitle(
             title,
             year,
@@ -293,14 +359,17 @@ export class KissbaeScraper extends BaseProvider {
           return stream;
         }),
       );
+      if (settled.some((result) => result.status === "rejected"))
+        markIncomplete();
       const streams = settled
-        .filter((r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled")
+        .filter(
+          (r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled",
+        )
         .map((r) => r.value);
 
-      if (streams.length > 0) cache.set(streamKey, streams, TTL_MS.stream);
       return streams;
     } catch (error) {
-      handleError(error, this.logger, `Failed to get streams ${title}`);
+      handleProviderError(error, this.logger, `Failed to get streams ${title}`);
       return [];
     }
   }
@@ -312,8 +381,11 @@ export class KissbaeScraper extends BaseProvider {
         content.tmdbId?.toString();
       if (!tmdbId) return [];
       const cacheKey = `kissbae:subs:${tmdbId}:${content.type}:${content.season ?? 1}:${content.episode ?? 1}`;
-      const cached: Subtitle[] | null = cache.get(cacheKey);
-      if (cached) return cached;
+      const cached = cache.getWithExpiry<Subtitle[]>(cacheKey);
+      if (cached) {
+        limitValidity(cached.expiresAt);
+        return cached.value;
+      }
       const data = await axiosGet<TsdbResponse>(
         tsdbUrl(tmdbId, content.type, content.season, content.episode),
       );
@@ -321,7 +393,7 @@ export class KissbaeScraper extends BaseProvider {
       if (subs.length > 0) cache.set(cacheKey, subs, TTL_MS.stream);
       return subs;
     } catch (error) {
-      handleError(
+      handleProviderError(
         error,
         this.logger,
         `Failed to get subtitles ${content.title}`,
@@ -348,46 +420,61 @@ export class KissbaeScraper extends BaseProvider {
     slug: string,
     includeEpisodes = false,
   ): Promise<(KissbaeDetail & { episodes?: number[] }) | null> {
-    const cacheKey = `kissbae:detail:${slug}:${includeEpisodes ? "ep" : "info"}`;
-    const cached = cache.get(cacheKey) as
-      | (KissbaeDetail & { episodes?: number[] })
-      | null;
+    const [detail, episodes] = await Promise.all([
+      this.getMovieDetail(slug),
+      includeEpisodes
+        ? this.getEpisodeNumbers(slug).catch(() => undefined)
+        : undefined,
+    ]);
+    if (!detail) return null;
+    if (includeEpisodes && !episodes) markIncomplete();
+    return { ...detail, ...(episodes ? { episodes: [...episodes] } : {}) };
+  }
+
+  private async getEpisodeNumbers(slug: string) {
+    const key = `kissbae:episodes:${slug}`;
+    const cached = cache.get<number[]>(key);
     if (cached) return cached;
+    return share(key, async () => {
+      const html = await axiosGet<string>(
+        `${this.baseUrl}/watch/${encodeURIComponent(slug)}`,
+      );
+      if (!html) return;
+      const episodes = parseWatchEpisodes(html, slug);
+      if (episodes.length) cache.set(key, episodes, TTL_MS.stream);
+      return episodes;
+    });
+  }
 
-    const encodedSlug = encodeURIComponent(slug);
-    const [movieHtml, watchHtml] = includeEpisodes
-      ? await Promise.all([
-          axiosGet<string>(`${this.baseUrl}/movie/${encodedSlug}`),
-          axiosGet<string>(`${this.baseUrl}/watch/${encodedSlug}`),
-        ])
-      : [
-          await axiosGet<string>(`${this.baseUrl}/movie/${encodedSlug}`),
-          null,
-        ];
-    if (!movieHtml) return null;
-
-    const jsonLd = parseJsonLd(movieHtml) ?? {};
-    const images = Array.isArray(jsonLd.image) ? jsonLd.image : [];
-    const poster = this.imageUrl(
-      typeof images[0] === "string" ? images[0] : "",
-    );
-    const backdrop = this.imageUrl(
-      typeof images[1] === "string" ? images[1] : "",
-    );
-    const detail: KissbaeDetail & { episodes?: number[] } = {
-      slug,
-      title: (jsonLd.name as string) || slug,
-      description: (jsonLd.description as string) || "",
-      poster,
-      backdrop,
-      year: safeParseYear(jsonLd.datePublished as string | undefined),
-      genres: Array.isArray(jsonLd.genre) ? jsonLd.genre.map(String) : [],
-      ...(includeEpisodes
-        ? { episodes: parseWatchEpisodes(watchHtml ?? "", slug) }
-        : {}),
-    };
-    cache.set(cacheKey, detail, TTL_MS.content);
-    return detail;
+  private async getMovieDetail(slug: string) {
+    const cacheKey = `kissbae:detail:${slug}`;
+    const cached = cache.get<KissbaeDetail>(cacheKey);
+    if (cached) return cached;
+    return share(cacheKey, async () => {
+      const movieHtml = await axiosGet<string>(
+        `${this.baseUrl}/movie/${encodeURIComponent(slug)}`,
+      );
+      if (!movieHtml) return null;
+      const jsonLd = parseJsonLd(movieHtml) ?? {};
+      const images = Array.isArray(jsonLd.image) ? jsonLd.image : [];
+      const poster = this.imageUrl(
+        typeof images[0] === "string" ? images[0] : "",
+      );
+      const backdrop = this.imageUrl(
+        typeof images[1] === "string" ? images[1] : "",
+      );
+      const detail: KissbaeDetail = {
+        slug,
+        title: (jsonLd.name as string) || slug,
+        description: (jsonLd.description as string) || "",
+        poster,
+        backdrop,
+        year: safeParseYear(jsonLd.datePublished as string | undefined),
+        genres: Array.isArray(jsonLd.genre) ? jsonLd.genre.map(String) : [],
+      };
+      cache.set(cacheKey, detail, TTL_MS.content);
+      return detail;
+    });
   }
 
   private async searchItem(
@@ -402,7 +489,10 @@ export class KissbaeScraper extends BaseProvider {
     const results = (data?.results ?? []).filter((item) =>
       this.matchesType(item, type),
     );
-    if (results.length === 0) return null;
+    if (!results.length) {
+      if (Array.isArray(data?.results)) confirmedMiss();
+      return null;
+    }
     const candidates = results.map((item) => ({
       slug: item.slug,
       title: item.title,
@@ -410,7 +500,13 @@ export class KissbaeScraper extends BaseProvider {
       year: item.year ?? new Date().getUTCFullYear(),
     }));
     try {
-      const [match] = matchTitle(candidates, title, year, season ?? 1, altTitle);
+      const [match] = matchTitle(
+        candidates,
+        title,
+        year,
+        season ?? 1,
+        altTitle,
+      );
       return match ?? null;
     } catch {
       return null;
@@ -423,21 +519,21 @@ export class KissbaeScraper extends BaseProvider {
     const target = vidboltResolve(embedUrl);
     if (!target) return null;
     const cacheKey = `kissbae:vidbolt:${target.query}`;
-    const cached: VidboltStream | null = cache.get(cacheKey);
-    if (cached) return cached;
-
-    const page = await vidboltClient.get<string>(target.embedPage, {
-      headers: BROWSER_HEADERS,
-    });
-    const token = /__vbTok="([^"]+)"/.exec(page.data ?? "")?.[1];
-    if (!token) return null;
-    const cookies = (page.headers["set-cookie"] ?? [])
-      .map((cookie) => cookie.split(";")[0])
-      .join("; ");
-    const response = await vidboltClient.get<VidboltResolveResponse>(
-      `${VIDBOLT_ORIGIN}/api/resolve?${target.query}`,
-      {
-        headers: {
+    const cached = cache.getWithExpiry<VidboltStream>(cacheKey);
+    if (cached) {
+      limitValidity(cached.expiresAt);
+      return cached.value;
+    }
+    return share(cacheKey, async () => {
+      const page = await vidboltGet<string>(target.embedPage, BROWSER_HEADERS);
+      const token = /__vbTok="([^"]+)"/.exec(page.data ?? "")?.[1];
+      if (!token) return null;
+      const cookies = (page.headers["set-cookie"] ?? [])
+        .map((cookie) => cookie.split(";")[0])
+        .join("; ");
+      const response = await vidboltGet<VidboltResolveResponse>(
+        `${VIDBOLT_ORIGIN}/api/resolve?${target.query}`,
+        {
           ...BROWSER_HEADERS,
           Accept: "application/json, text/plain, */*",
           Origin: VIDBOLT_ORIGIN,
@@ -448,36 +544,35 @@ export class KissbaeScraper extends BaseProvider {
           "sec-fetch-mode": "cors",
           "sec-fetch-site": "same-origin",
         },
-      },
-    );
-    const stream = response.data?.stream;
-    if (!stream) return null;
-    cache.set(cacheKey, stream, TTL_MS.stream);
-    return stream;
+      );
+      const stream = response.data?.stream;
+      if (!stream?.sources?.length) return null;
+      const expires = Math.min(
+        Date.now() + TTL_MS.stream,
+        ...stream.sources.map((source) => urlExpiry(source.url)),
+      );
+      cache.set(cacheKey, stream, expires - Date.now());
+      limitValidity(expires);
+      return stream;
+    });
   }
 
-  private async toMetaPreview(
+  private toInput(
     item: KissbaeItem,
     type: ContentType,
-    config: UserConfig,
-    saveToDb = true,
-  ): Promise<MetaPreview> {
-    const tmdbId = slugTmdbId(item.slug);
-    const tmdbDetail = tmdbId ? await tmdb.getDetailTmdb(tmdbId, type) : null;
-    return ProviderService.buildCatalogPreview(
-      {
-        provider: this.name,
-        externalId: item.slug,
-        prefix: Prefix.KISSBAE,
-        title: item.title,
-        type,
-        sitePoster: this.imageUrl(item.poster),
-        ...(item.year !== undefined ? { year: item.year } : {}),
-        tmdbDetail,
-        saveToDb,
-      },
-      config,
-    );
+    saveToDb: boolean,
+  ): CatalogInput {
+    return {
+      provider: this.name,
+      externalId: item.slug,
+      prefix: Prefix.KISSBAE,
+      title: item.title,
+      type,
+      sitePoster: this.imageUrl(item.poster),
+      ...(item.year !== undefined ? { year: item.year } : {}),
+      tmdbIdOverride: slugTmdbId(item.slug) ?? undefined,
+      saveToDb,
+    };
   }
 
   private matchesType(item: KissbaeSearchResult, type: ContentType) {

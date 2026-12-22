@@ -20,6 +20,7 @@ import {
   defaultConfig,
   UserConfig,
 } from "../../lib/manifest.js";
+import { RequestTiming } from "../../service/resource/provider-results.js";
 import { getSetDecryptedSubtitle } from "../../source/kisskh-subtitle.js";
 import { TTL_SECS } from "../../utils/cache.js";
 import { getOrigin } from "../../utils/domain.js";
@@ -216,7 +217,9 @@ function buildCacheControl(result: Cache, isPrivate: boolean): string {
   if (Number.isInteger(result.staleError)) {
     directives.push(`stale-if-error=${result.staleError}`);
   }
-  return directives.length > 0 ? `${directives.join(", ")}, public` : "no-cache";
+  return directives.length > 0
+    ? `${directives.join(", ")}, public`
+    : "no-cache";
 }
 
 async function handleResourceRequest(
@@ -225,6 +228,7 @@ async function handleResourceRequest(
   config: UserConfig,
   hasConfigPrefix: boolean,
 ) {
+  const timing = new RequestTiming();
   if (!isResourceEnabled(config, resource)) {
     return c.json({ err: "resource not found" }, 404, {
       "Access-Control-Allow-Origin": "*",
@@ -239,27 +243,36 @@ async function handleResourceRequest(
   let result: Cache;
   switch (resource) {
     case "catalog":
-      result = await buildCatalogHandler(parsed, config);
+      result = await buildCatalogHandler(parsed, config, timing);
       break;
     case "meta":
-      result = await buildMetaHandler(parsed, config);
+      result = await buildMetaHandler(parsed, config, timing);
       break;
     case "stream":
-      result = await buildStreamHandler(parsed, config);
+      result = await buildStreamHandler(parsed, config, timing);
       break;
     case "subtitles":
-      result = await buildSubtitleHandler(parsed, config);
+      result = await buildSubtitleHandler(parsed, config, timing);
       break;
     default:
       return c.json({ err: "resource not found" }, 404);
   }
 
   const isPrivate =
-    resource === "stream" && Boolean(config.tbKey || config.mfpPass);
-  return c.json(result, 200, {
+    (resource === "stream" &&
+      Boolean(config.tbKey || config.mfpUrl || config.mfpPass || config.ip)) ||
+    (resource === "catalog" && config.poster === "custom");
+  const response = c.json(result, 200, {
     "Access-Control-Allow-Origin": "*",
-    "Cache-Control": buildCacheControl(result, isPrivate),
+    "Cache-Control":
+      !isPrivate &&
+      (resource === "stream" || resource === "subtitles") &&
+      !result.cacheMaxAge
+        ? "no-store"
+        : buildCacheControl(result, isPrivate),
   });
+  timing.observe(resource);
+  return response;
 }
 
 // Handle manifest routes

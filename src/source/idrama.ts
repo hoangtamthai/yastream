@@ -12,9 +12,11 @@ import { axiosGet } from "../utils/axios.js";
 import { cache, TTL_MS } from "../utils/cache.js";
 import { mapWithConcurrency } from "../utils/concurrency.js";
 import { IDRAMA_ORIGIN } from "../utils/constant.js";
-import { handleError } from "../utils/error.js";
+import { handleProviderError } from "../utils/error.js";
 import { formatStreamTitle, safeParseYear } from "../utils/format.js";
-import { probeStreamInfo } from "../utils/info.js";
+import { urlExpiry } from "../service/resource/provider-results.js";
+import { limitValidity } from "../utils/operation.js";
+import { optionalStreamInfo } from "../utils/info.js";
 import { ContentDetail } from "./meta.js";
 import { BaseProvider } from "./provider.js";
 
@@ -63,9 +65,6 @@ export class IDramaScraper extends BaseProvider {
       if (!search) return [];
       this.logger.log(`Search | ${search}`);
       const url = `${this.baseUrl}/?s=${encodeURIComponent(search)}`;
-      const searchKey = `search:${url}`;
-      const cacheCatalog: MetaPreview[] | null = cache.get(searchKey);
-      if (cacheCatalog) return cacheCatalog;
 
       const items = await this.getItems(url);
       const catalog: MetaPreview[] = items.map((item) => ({
@@ -74,12 +73,13 @@ export class IDramaScraper extends BaseProvider {
         name: item.title,
         poster: item.poster,
       }));
-      if (catalog.length > 0) {
-        cache.set(searchKey, catalog);
-      }
       return catalog;
     } catch (error) {
-      handleError(error, this.logger, `searchCatalog (${args.extra.search})`);
+      handleProviderError(
+        error,
+        this.logger,
+        `searchCatalog (${args.extra.search})`,
+      );
       return [];
     }
   }
@@ -92,9 +92,6 @@ export class IDramaScraper extends BaseProvider {
       const { type, extra } = args;
       const page = this.getPage(this.pageSize, extra.skip);
       const url = `${this.baseUrl}/page/${page}/`;
-      const catalogKey = `catalog:${url}`;
-      const cacheCatalog: MetaPreview[] | null = cache.get(catalogKey);
-      if (cacheCatalog) return cacheCatalog;
 
       const items = await this.getItems(url);
       const catalog: MetaPreview[] = items.map((item) => ({
@@ -103,12 +100,9 @@ export class IDramaScraper extends BaseProvider {
         name: item.title,
         poster: item.poster,
       }));
-      if (catalog.length > 0) {
-        cache.set(catalogKey, catalog, 4 * 60 * 60 * 1000);
-      }
       return catalog;
     } catch (error) {
-      handleError(error, this.logger, `getCatalog (${args.id})`);
+      handleProviderError(error, this.logger, `getCatalog (${args.id})`);
       return [];
     }
   }
@@ -198,7 +192,7 @@ export class IDramaScraper extends BaseProvider {
       cache.set(metaKey, meta);
       return meta;
     } catch (error) {
-      handleError(error, this.logger, `getMeta (${content.idramaId})`);
+      handleProviderError(error, this.logger, `getMeta (${content.idramaId})`);
       return null;
     }
   }
@@ -207,21 +201,17 @@ export class IDramaScraper extends BaseProvider {
     content: ContentDetail,
     config: UserConfig,
   ): Promise<Stream[]> {
-    const { title, type, year, season, episode } = content;
+    const { title, year, season, episode } = content;
     const postId = content.idramaId || content.id;
     try {
       if (!postId) return [];
       this.logger.log(`Stream | ${title} ${postId}`);
-      const streamKey = `streams:${type}:${this.name}:${postId}:${season}:${episode}:${config.info}`;
-      const cacheStreams: Stream[] | null = cache.get(streamKey);
-      if (cacheStreams) return cacheStreams;
-
       const detail = await this.getStreamDetail(postId);
       if (!detail) return [];
       const url = episode ? detail.urls[episode - 1] : detail.urls[0];
       if (!url) return [];
 
-      const info = config.info ? await probeStreamInfo(url) : undefined;
+      const info = config.info ? optionalStreamInfo(url) : undefined;
       const formatTitle = formatStreamTitle(title, year, season, episode, info);
       this.logger.log(`Stream Url | ${url}`);
       const streams: Stream[] = [
@@ -236,10 +226,9 @@ export class IDramaScraper extends BaseProvider {
           },
         },
       ];
-      cache.set(streamKey, streams, TTL_MS.stream);
       return streams;
     } catch (error) {
-      handleError(error, this.logger, `getStreams (${postId})`);
+      handleProviderError(error, this.logger, `getStreams (${postId})`);
       return [];
     }
   }
@@ -267,15 +256,18 @@ export class IDramaScraper extends BaseProvider {
         };
       });
     } catch (error) {
-      handleError(error, this.logger, `Episodes not found (${postId})`);
+      handleProviderError(error, this.logger, `Episodes not found (${postId})`);
       return [];
     }
   }
 
   async getStreamDetail(postId: string): Promise<IDramaDetail | null> {
     const detailKey = `detail:idrama:${postId}`;
-    const cacheDetail = cache.get(detailKey);
-    if (cacheDetail) return cacheDetail;
+    const cacheDetail = cache.getWithExpiry<IDramaDetail>(detailKey);
+    if (cacheDetail) {
+      limitValidity(cacheDetail.expiresAt);
+      return cacheDetail.value;
+    }
 
     const isOneLegend =
       this.baseUrl.toLowerCase().includes("onelegend") ||
@@ -303,7 +295,8 @@ export class IDramaScraper extends BaseProvider {
       thumbnail,
       year,
     };
-    cache.set(detailKey, detail, 1 * 60 * 60 * 1000);
+    const expires = Math.min(Date.now() + 60 * 60_000, ...urls.map(urlExpiry));
+    if (urls.length) cache.set(detailKey, detail, expires - Date.now());
     return detail;
   }
 
@@ -363,7 +356,7 @@ export class IDramaScraper extends BaseProvider {
             type: item.link.includes("/tvshows/") ? "series" : "movie",
           };
         } catch (err) {
-          handleError(
+          handleProviderError(
             err,
             this.logger,
             `Failed to get meta for ${item.title}`,

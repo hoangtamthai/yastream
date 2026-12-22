@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { EStream, StreamInsert } from "../db/schema/stream.js";
+import { probing } from "../service/background/queue.js";
+import { limitValidity, operationSignal, timeRemaining } from "./operation.js";
 import { axiosGet } from "./axios.js";
 import { cache, TTL_MS } from "./cache.js";
 import { createSemaphore, createSingleflight } from "./concurrency.js";
@@ -13,7 +15,7 @@ import { isSafePublicUrl } from "./url-validation.js";
 
 const execFileAsync = promisify(execFile);
 const logger = new Logger("INFO");
-const ffprobeSemaphore = createSemaphore(ENV.FFPROBE_CONCURRENCY);
+const ffprobeSemaphore = createSemaphore(ENV.FFPROBE_CONCURRENCY, 24);
 const probeSingleflight = createSingleflight();
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -89,24 +91,82 @@ export function checkWorkingStream(info: StreamInfo | undefined) {
   );
 }
 
+export interface Playlist {
+  playlist: string | null;
+  fetchedUrl: string;
+  headerKey: string;
+}
+
+export function headerKey(headers?: Record<string, string>) {
+  const values = Object.entries(sanitizeRequestHeaders(headers) ?? {}).sort(
+    ([a], [b]) => a.localeCompare(b),
+  );
+  return hashSHA256(JSON.stringify(values));
+}
+
+function matchingPlaylist(
+  url: string,
+  headers?: Record<string, string>,
+  snapshot?: Playlist,
+) {
+  return snapshot?.fetchedUrl === url &&
+    snapshot.headerKey === headerKey(headers)
+    ? snapshot.playlist
+    : null;
+}
+
+function probeId(url: string, headers?: Record<string, string>) {
+  return `probe:${hashSHA256(url)}:${headerKey(headers)}`;
+}
+
+// Reuse the response already obtained during resolution. An optional process
+// must never hold up a playable URL or crowd out foreground requests.
+export function optionalStreamInfo(
+  url: string,
+  headers?: Record<string, string>,
+  snapshot?: Playlist,
+) {
+  if (!isSafePublicUrl(url)) return;
+  const key = probeId(url, headers);
+  const known = cache.get<StreamInfo>(key);
+  if (known) return known;
+  const body = matchingPlaylist(url, headers, snapshot);
+  const partial = body ? parsePlaylist(url, body).info : undefined;
+  if (partial?.resolution && partial.minutes !== undefined) {
+    cache.set(key, partial, TTL_MS.stream);
+    return partial;
+  }
+  if (!cache.get(`${key}:cooldown`)) {
+    probing.enqueue("probe", key, async () => {
+      if (!(await probeStreamInfo(url, headers, snapshot)))
+        cache.set(`${key}:cooldown`, true, 60_000);
+    });
+  }
+  // Serve freshly probed fields on a subsequent request.
+  limitValidity(Date.now() + 15_000);
+  return partial;
+}
+
 export async function probeStreamInfo(
   url: string,
   headers?: Record<string, string>,
+  snapshot?: Playlist,
 ): Promise<StreamInfo | undefined> {
   if (!isSafePublicUrl(url)) {
     return undefined;
   }
   const sanitizedHeaders = sanitizeRequestHeaders(headers);
-  const probeKey = `probe:${hashSHA256(url)}`;
+  const probeKey = probeId(url, sanitizedHeaders);
   const cached = cache.get(probeKey) as StreamInfo | null;
   if (cached) return cached;
 
-  return probeSingleflight(probeKey, async () => {
+  const probe = async () => {
     let info: StreamInfo | undefined = undefined;
     try {
       const uri = new URL(url);
-      if (uri.pathname.endsWith(".m3u8")) {
-        info = await probeM3u8(url, sanitizedHeaders);
+      const playlist = matchingPlaylist(url, sanitizedHeaders, snapshot);
+      if (playlist || uri.pathname.toLowerCase().endsWith(".m3u8")) {
+        info = await probeM3u8(url, sanitizedHeaders, playlist);
       } else {
         info = await probeMp4(url, sanitizedHeaders);
       }
@@ -121,7 +181,8 @@ export async function probeStreamInfo(
       );
     }
     return info;
-  });
+  };
+  return operationSignal() ? probe() : probeSingleflight(probeKey, probe);
 }
 
 function extractResolution(streams?: ProbeStream[]): Resolution | undefined {
@@ -166,13 +227,8 @@ function getMinutes(durationSeconds: number) {
   return Math.floor((durationSeconds / 60) % 60);
 }
 
-async function probeM3u8(
-  url: string,
-  headers?: Record<string, string>,
-): Promise<StreamInfo | undefined> {
-  logger.log(`GET m3u8 | ${sanitizeUrl(url)}`);
-  const data = await axiosGet<string>(url, headers ? { headers } : undefined);
-  if (!data) return undefined;
+function parsePlaylist(url: string, data: string) {
+  const info: StreamInfo = {};
   const lines = data.split(/\r?\n/);
 
   let totalDuration = 0;
@@ -183,7 +239,12 @@ async function probeM3u8(
     const line = rawLine.trim();
     if (!line) continue;
 
-    if (line.startsWith("#EXTINF:")) {
+    if (line.startsWith("#EXT-X-STREAM-INF:")) {
+      const match = /RESOLUTION=(\d+)x(\d+)/i.exec(line);
+      if (match && Number(match[1]) > (info.resolution?.width ?? 0)) {
+        info.resolution = { width: Number(match[1]), height: Number(match[2]) };
+      }
+    } else if (line.startsWith("#EXTINF:")) {
       const currentDuration = parseFloat(
         line.split(":")[1]?.replace(",", "") || "",
       );
@@ -204,7 +265,41 @@ async function probeM3u8(
     }
   }
 
-  let gb = totalSizeInBytes / (1024 * 1024 * 1024);
+  if (totalDuration > 0) {
+    info.hours = getHours(totalDuration);
+    info.minutes = getMinutes(totalDuration);
+  }
+  if (totalSizeInBytes > 0) info.size = totalSizeInBytes / 1024 ** 3;
+  return { info, totalDuration, firstSegmentUrl };
+}
+
+async function probeM3u8(
+  url: string,
+  headers?: Record<string, string>,
+  playlist?: string | null,
+): Promise<StreamInfo | undefined> {
+  const data =
+    playlist ??
+    (await axiosGet<string>(
+      url,
+      {
+        ...(headers ? { headers } : {}),
+        maxRedirects: 0,
+        maxContentLength: 1024 * 1024,
+        responseType: "text",
+      },
+      0,
+    ));
+  if (!data || !data.trimStart().startsWith("#EXTM3U")) return undefined;
+  const parsed = parsePlaylist(url, data);
+  const { info, firstSegmentUrl } = parsed;
+  if (
+    info.resolution &&
+    (info.minutes !== undefined || !firstSegmentUrl?.includes(".ts"))
+  )
+    return info;
+  let totalDuration = parsed.totalDuration;
+  let gb = info.size ?? 0;
   let probeResult: ProbeInfo | null = null;
   let probedSegment = false;
   if (firstSegmentUrl) {
@@ -230,11 +325,14 @@ async function probeM3u8(
   }
 
   const probeDuration = Number(probeResult?.format?.duration);
-  if (Number.isFinite(probeDuration) && probeDuration > 0 && totalDuration === 0) {
+  if (
+    Number.isFinite(probeDuration) &&
+    probeDuration > 0 &&
+    totalDuration === 0
+  ) {
     totalDuration = probeDuration;
   }
 
-  const info: StreamInfo = {};
   if (totalDuration > 0) {
     info.hours = getHours(totalDuration);
     info.minutes = getMinutes(totalDuration);
@@ -340,19 +438,25 @@ async function runFfprobe(
   args: string[],
   env?: Record<string, string | undefined>,
 ): Promise<string> {
+  const signal = operationSignal();
+  signal?.throwIfAborted();
+  const timeout = Math.min(10_000, timeRemaining());
+  if (timeout <= 0) throw new ProbeInfoError("Deadline exceeded");
   if (typeof Bun !== "undefined") {
     const proc = Bun.spawn(["ffprobe", ...args], {
       stdout: "pipe",
       stderr: "pipe",
       ...(env ? { env } : {}),
     });
-    const timer = setTimeout(() => {
+    const kill = () => {
       try {
         proc.kill();
       } catch {
         // ignore if already exited
       }
-    }, 10000);
+    };
+    signal?.addEventListener("abort", kill, { once: true });
+    const timer = setTimeout(kill, timeout);
     try {
       const [stdout, stderr, exitCode] = await Promise.all([
         new Response(proc.stdout).text(),
@@ -365,11 +469,13 @@ async function runFfprobe(
       return stdout;
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", kill);
     }
   }
 
   const { stdout } = await execFileAsync("ffprobe", args, {
-    timeout: 10000,
+    timeout,
+    ...(signal ? { signal } : {}),
     ...(env ? { env } : {}),
   });
   return stdout;
@@ -408,7 +514,7 @@ export async function getProbeInfo(
     } catch (error) {
       throw new ProbeInfoError(`FFprobe failed: ${formatError(error)}`);
     }
-  });
+  }, operationSignal());
 }
 
 export function toQuality(resolution: Resolution) {

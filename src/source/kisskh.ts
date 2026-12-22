@@ -9,7 +9,7 @@ import {
 } from "@stremio-addon/sdk";
 import vm from "node:vm";
 import { uuidv7 } from "uuidv7";
-import { upsertProviderContent, upsertStream } from "../db/queries.js";
+import { upsertStream } from "../db/queries.js";
 import { StreamInsert } from "../db/schema/stream.js";
 import { SubtitleInsert } from "../db/schema/subtitle.js";
 import { Prefix, UserConfig } from "../lib/manifest.js";
@@ -17,32 +17,37 @@ import ProviderService from "../service/provider/provider-service.js";
 import StreamService from "../service/resource/stream-service.js";
 import SubtitleService from "../service/resource/subtitle-service.js";
 import { axiosGet } from "../utils/axios.js";
-import { cache, TTL_MS } from "../utils/cache.js";
-import { mapWithConcurrency } from "../utils/concurrency.js";
+import { TTL_MS } from "../utils/cache.js";
+import { buildCatalogPage } from "../service/provider/catalog.js";
 import { RATE_LIMIT_DESCRIPTION, TICKCOUNTER_HOST } from "../utils/constant.js";
 import { getOrigin } from "../utils/domain.js";
 import { ENV } from "../utils/env.js";
 import {
-  handleError,
+  handleProviderError,
   KisskhDetailError,
   KisskhEpisodeError,
   KisskhTokenError,
   RateLimitError,
 } from "../utils/error.js";
 import {
-  cleanUrl,
   formatStreamTitle,
   parseOrigin,
   safeParseYear,
 } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
-import { applyStreamInfoToRow, probeStreamInfo } from "../utils/info.js";
+import { applyStreamInfoToRow, optionalStreamInfo } from "../utils/info.js";
 import { CountryCode, iso639FromCountryCode } from "../utils/language.js";
 import { sanitizeUrl } from "../utils/logger.js";
-import { matchesHost } from "../utils/url-validation.js";
-import { getSetDecryptedSubtitle } from "./kisskh-subtitle.js";
+import { createSingleflight } from "../utils/concurrency.js";
+import {
+  confirmedMiss,
+  recordFailure,
+  operationSignal,
+} from "../utils/operation.js";
+import { isSafePublicUrl, matchesHost } from "../utils/url-validation.js";
+import { urlExpiry } from "../service/resource/provider-results.js";
 import { ContentDetail } from "./meta.js";
-import { BaseProvider } from "./provider.js";
+import { BaseProvider, DeferCatalog } from "./provider.js";
 import { tmdb } from "./tmdb.js";
 
 export interface SearchResult {
@@ -150,7 +155,7 @@ export class KissKHScraperr extends BaseProvider {
     tv: "1",
   };
   private tokenJsCode: string | null = null;
-  private tokenJsPromise: Promise<string> | null = null;
+  private readonly tokenScriptOnce = createSingleflight();
   private nsfwIds = new Set([
     13797, 13771, 13757, 13756, 13711, 13690, 13657, 13639, 13616, 13596, 13449,
     13398, 13377, 13373, 13372, 13370, 13446, 13399, 13371, 13306, 13295, 13286,
@@ -171,9 +176,14 @@ export class KissKHScraperr extends BaseProvider {
     [12479, "241860"],
   ]);
 
+  getKnownTmdbId(id: string) {
+    return this.kisskhTmdb.get(Number(id));
+  }
+
   async searchCatalog(
     args: CatalogHandlerArgs,
     config: UserConfig,
+    defer?: DeferCatalog,
   ): Promise<MetaPreview[]> {
     try {
       const { type, extra } = args;
@@ -196,32 +206,29 @@ export class KissKHScraperr extends BaseProvider {
           ? result.episodesCount >= 1
           : result.episodesCount === 1,
       );
-      return await mapWithConcurrency(filterResults, 5, async (kissItem) => {
-        const kisskhId = parseInt(kissItem.id, 10);
-        const tmdbIdOverride = this.kisskhTmdb.get(kisskhId);
-        const tmdbDetail = tmdbIdOverride
-          ? await tmdb.getDetailTmdb(tmdbIdOverride, type)
-          : await tmdb.searchDetail(kissItem.title, type);
-        return ProviderService.buildCatalogPreview(
-          {
-            provider: this.name,
-            externalId: kissItem.id.toString(),
-            prefix: Prefix.KISSKH,
-            title: kissItem.title,
-            type,
-            sitePoster: kissItem.thumbnail,
-            tmdbDetail,
-            ...(tmdbIdOverride ? { tmdbIdOverride } : {}),
-            saveToDb: false,
-            isNsfw: this.nsfwIds.has(kisskhId),
-            nsfwThumbnail: this.nsfwDefaultThumbnail,
-            includeBackground: true,
-          },
-          config,
-        );
-      });
+      return await buildCatalogPage(
+        filterResults.map((item) => ({
+          provider: this.name,
+          externalId: String(item.id),
+          prefix: Prefix.KISSKH,
+          title: item.title,
+          type,
+          sitePoster: item.thumbnail,
+          tmdbIdOverride: this.getKnownTmdbId(String(item.id)),
+          saveToDb: false,
+          isNsfw: this.nsfwIds.has(Number(item.id)),
+          nsfwThumbnail: this.nsfwDefaultThumbnail,
+          includeBackground: true,
+        })),
+        config,
+        defer,
+      );
     } catch (error) {
-      handleError(error, this.logger, `Failed to search ${args.extra.search}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Failed to search ${args.extra.search}`,
+      );
       return [];
     }
   }
@@ -232,6 +239,7 @@ export class KissKHScraperr extends BaseProvider {
   async getCatalog(
     args: CatalogHandlerArgs,
     config: UserConfig,
+    defer?: DeferCatalog,
   ): Promise<MetaPreview[]> {
     try {
       const { id, type, extra } = args;
@@ -263,7 +271,7 @@ export class KissKHScraperr extends BaseProvider {
       const catalogDatas = await Promise.all(
         urls.map((url) => {
           this.logger.log(`GET catalog | ${url}`);
-          return axiosGet<KisskhCatalogData>(url);
+          return axiosGet<KisskhCatalogData>(url, undefined, 15 * 60_000);
         }),
       );
 
@@ -271,31 +279,30 @@ export class KissKHScraperr extends BaseProvider {
         .filter((res): res is KisskhCatalogData => !!res?.data)
         .flatMap((res) => res.data);
 
-      return await mapWithConcurrency(flatDatas, 5, async (kissItem) => {
-        const tmdbIdOverride = this.kisskhTmdb.get(kissItem.id);
-        const tmdbDetail = tmdbIdOverride
-          ? await tmdb.getDetailTmdb(tmdbIdOverride, type)
-          : await tmdb.searchDetail(kissItem.title, type);
-        return ProviderService.buildCatalogPreview(
-          {
-            provider: this.name,
-            externalId: kissItem.id.toString(),
-            prefix: Prefix.KISSKH,
-            title: kissItem.title,
-            type,
-            sitePoster: kissItem.thumbnail,
-            tmdbDetail,
-            ...(tmdbIdOverride ? { tmdbIdOverride } : {}),
-            saveToDb: true,
-            isNsfw: this.nsfwIds.has(kissItem.id),
-            nsfwThumbnail: this.nsfwDefaultThumbnail,
-            includeBackground: true,
-          },
-          config,
-        );
-      });
+      return await buildCatalogPage(
+        flatDatas.map((item) => ({
+          provider: this.name,
+          externalId: String(item.id),
+          prefix: Prefix.KISSKH,
+          title: item.title,
+          type,
+          sitePoster: item.thumbnail,
+          tmdbIdOverride: this.getKnownTmdbId(String(item.id)),
+          saveToDb: true,
+          isNsfw: this.nsfwIds.has(Number(item.id)),
+          nsfwThumbnail: this.nsfwDefaultThumbnail,
+          includeBackground: true,
+          country: countryName,
+        })),
+        config,
+        defer,
+      );
     } catch (error) {
-      handleError(error, this.logger, `Failed to get catalog ${args.id}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Failed to get catalog ${args.id}`,
+      );
       return [];
     }
   }
@@ -306,19 +313,22 @@ export class KissKHScraperr extends BaseProvider {
   ): Promise<MetaDetail | null> {
     try {
       const targetId = content.kisskhId || content.id;
-      const detail = await this.getDetail(targetId);
+      const knownId =
+        this.getKnownTmdbId(targetId) ?? content.tmdbId?.toString();
+      const [response, known] = await Promise.all([
+        this.getDetail(targetId),
+        knownId ? tmdb.getDetailTmdb(knownId, type) : null,
+      ]);
+      const detail = response;
       let { iso: date, year } = safeIsoDate(detail.releaseDate);
-      const tmdbDetail = await tmdb.searchDetail(detail.title, type);
+      const tmdbDetail = knownId
+        ? known
+        : await tmdb.searchDetail(detail.title, type);
       const background = tmdbDetail?.background || detail.thumbnail;
-      let contentId: string | null = null;
 
       if (tmdbDetail) {
-        detail.description = tmdbDetail.overview || detail.description;
-        year = tmdbDetail.year;
+        year = tmdbDetail.year || year;
         date = `${year}-01-01T00:00:00.000Z`;
-        if (ENV.DATABASE_ENABLED) {
-          contentId = await ProviderService.saveContentByTmdb(tmdbDetail, type);
-        }
       }
 
       const season = 1;
@@ -327,7 +337,7 @@ export class KissKHScraperr extends BaseProvider {
         released: date,
         title: detail.title,
         type,
-        description: detail.description,
+        description: tmdbDetail?.overview || detail.description,
         thumbnail: detail.thumbnail,
         background,
         season,
@@ -341,28 +351,34 @@ export class KissKHScraperr extends BaseProvider {
         poster: detail.thumbnail,
         background,
         type,
-        description: detail.description,
+        description: tmdbDetail?.overview || detail.description,
         country: detail.country,
         released: date,
         videos,
       };
 
       if (ENV.DATABASE_ENABLED) {
-        await upsertProviderContent({
-          id: metaId,
-          contentId,
-          title: detail.title,
-          ttl: null,
-          provider: this.name,
-          externalId: detail.id.toString(),
-          image: detail.thumbnail,
-          year,
-          type,
-        });
+        ProviderService.saveMetadata(
+          {
+            id: metaId,
+            title: detail.title,
+            ttl: null,
+            provider: this.name,
+            externalId: detail.id.toString(),
+            image: detail.thumbnail,
+            year,
+            type,
+          },
+          tmdbDetail,
+        );
       }
       return meta;
     } catch (error) {
-      handleError(error, this.logger, `Failed to get meta ${content.title}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Failed to get meta ${content.title}`,
+      );
       return null;
     }
   }
@@ -372,13 +388,8 @@ export class KissKHScraperr extends BaseProvider {
     config: UserConfig,
   ): Promise<Stream[]> {
     this.logger.log(`Stream | ${content.title} ${content.id}`);
-    const { title, type, year, season, episode, id, kisskhId, altTitle } =
-      content;
+    const { title, type, year, season, episode, kisskhId, altTitle } = content;
     try {
-      const streamKey = `streams:${type}:${this.name}:${id}:${season}:${episode}:${config.info}`;
-      const cacheStreams = cache.get(streamKey);
-      if (cacheStreams) return cacheStreams;
-
       if (kisskhId) {
         const dbStreams = await StreamService.getDbStreams(
           `${this.name}:${kisskhId}`,
@@ -388,7 +399,6 @@ export class KissKHScraperr extends BaseProvider {
           config,
         );
         if (dbStreams.length > 0) {
-          cache.set(streamKey, dbStreams, TTL_MS.stream);
           return dbStreams;
         }
       }
@@ -418,11 +428,15 @@ export class KissKHScraperr extends BaseProvider {
         content,
         config,
       );
-      if (streams.length > 0) cache.set(streamKey, streams, TTL_MS.stream);
       return streams;
     } catch (error) {
-      handleError(error, this.logger, `Failed to get streams ${content.title}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Failed to get streams ${content.title}`,
+      );
       if (error instanceof RateLimitError) {
+        recordFailure("limited");
         return [
           {
             name: this.displayName,
@@ -442,10 +456,6 @@ export class KissKHScraperr extends BaseProvider {
 
   async getSubtitles(content: ContentDetail): Promise<Subtitle[]> {
     try {
-      const subtitleKey = `subtitles:${content.type}:${this.name}:${content.id}:${content.season}:${content.episode}`;
-      const cacheSubtitles: Subtitle[] | null = cache.get(subtitleKey);
-      if (cacheSubtitles) return cacheSubtitles;
-
       let kisskhId = content.kisskhId;
       if (kisskhId) {
         const savedSubtitles = await SubtitleService.getSubtitlesFromDb(
@@ -454,7 +464,6 @@ export class KissKHScraperr extends BaseProvider {
           content.episode ?? 1,
         );
         if (savedSubtitles.length > 0) {
-          cache.set(subtitleKey, savedSubtitles, TTL_MS.stream);
           return savedSubtitles;
         }
       } else {
@@ -474,14 +483,11 @@ export class KissKHScraperr extends BaseProvider {
       const subtitles = await this._getSubtitles(
         episodeData.episodeId,
         kisskhId,
-        content.episode,
+        content,
       );
-      if (subtitles.length > 0) {
-        cache.set(subtitleKey, subtitles, TTL_MS.stream);
-      }
       return subtitles;
     } catch (error) {
-      handleError(
+      handleProviderError(
         error,
         this.logger,
         `Failed to get subtitles ${content.title}`,
@@ -522,16 +528,7 @@ export class KissKHScraperr extends BaseProvider {
     const url = this._fixUrl(stream.Video);
     if (matchesHost(url, TICKCOUNTER_HOST)) return [];
 
-    const [, info] = await Promise.all([
-      ProviderService.syncContentAndProvider(
-        content,
-        kisskhId.toString(),
-        this.name,
-      ).catch((err) => {
-        handleError(err, this.logger, `Failed DB sync ${kisskhId}`);
-      }),
-      config.info ? probeStreamInfo(url) : Promise.resolve(undefined),
-    ]);
+    const info = config.info ? optionalStreamInfo(url) : undefined;
 
     const formatTitle = formatStreamTitle(title, year, season, episode, info);
     const streamDatas: Stream[] = [
@@ -554,53 +551,54 @@ export class KissKHScraperr extends BaseProvider {
         externalId: kisskhId.toString(),
         season: "1",
         episode: episode?.toString() ?? "1",
-        url: cleanUrl(url),
+        url,
         ttl: TTL_MS.stream,
       };
       applyStreamInfoToRow(streamRow, info);
-      await upsertStream([streamRow]);
+      ProviderService.enqueueSync(
+        content,
+        kisskhId,
+        this.name,
+        "stream",
+        async () => {
+          streamRow.ttl = Math.min(TTL_MS.stream, urlExpiry(url) - Date.now());
+          if (streamRow.ttl > 0) await upsertStream([streamRow]);
+        },
+      );
     }
     return streamDatas;
   }
 
   private async _loadTokenJsCode(): Promise<string> {
     if (this.tokenJsCode) return this.tokenJsCode;
-    if (!this.tokenJsPromise) {
-      this.tokenJsPromise = (async () => {
-        try {
-          const baseUrl = this.getBaseUrl();
-          const html = await axiosGet<string>(`${baseUrl}/index.html`);
-          if (!html) {
-            throw new KisskhTokenError(
-              `Failed to fetch index.html for token generation`,
-            );
-          }
-          const scriptSrc = COMMON_SCRIPT_REGEX.exec(html)?.[1];
-          if (!scriptSrc) {
-            throw new KisskhTokenError(
-              `Failed to find common script in index.html`,
-            );
-          }
-          const scriptUrl = new URL(scriptSrc, baseUrl);
-          if (scriptUrl.origin !== baseUrl) {
-            throw new KisskhTokenError(
-              `Refusing cross-origin token script: ${sanitizeUrl(scriptUrl.toString())}`,
-            );
-          }
-          const jsCode = await axiosGet<string>(scriptUrl.toString());
-          if (!jsCode) {
-            throw new KisskhTokenError(
-              `Failed to fetch token script ${scriptSrc}`,
-            );
-          }
-          this.tokenJsCode = jsCode;
-          return jsCode;
-        } finally {
-          this.tokenJsPromise = null;
-        }
-      })();
-    }
-    return this.tokenJsPromise;
+    const load = async () => {
+      const baseUrl = this.getBaseUrl();
+      const html = await axiosGet<string>(`${baseUrl}/index.html`);
+      if (!html) {
+        throw new KisskhTokenError(
+          `Failed to fetch index.html for token generation`,
+        );
+      }
+      const scriptSrc = COMMON_SCRIPT_REGEX.exec(html)?.[1];
+      if (!scriptSrc) {
+        throw new KisskhTokenError(
+          `Failed to find common script in index.html`,
+        );
+      }
+      const scriptUrl = new URL(scriptSrc, baseUrl);
+      if (scriptUrl.origin !== baseUrl) {
+        throw new KisskhTokenError(
+          `Refusing cross-origin token script: ${sanitizeUrl(scriptUrl.toString())}`,
+        );
+      }
+      const jsCode = await axiosGet<string>(scriptUrl.toString());
+      if (!jsCode) {
+        throw new KisskhTokenError(`Failed to fetch token script ${scriptSrc}`);
+      }
+      this.tokenJsCode = jsCode;
+      return jsCode;
+    };
+    return operationSignal() ? load() : this.tokenScriptOnce("script", load);
   }
 
   private async _getToken(episodeId: string, uid: string): Promise<string> {
@@ -637,8 +635,16 @@ export class KissKHScraperr extends BaseProvider {
   ): Promise<SearchResult[]> {
     const url = `${this.getSearchUrl()}${encodeURIComponent(title)}&type=0`;
     this.logger.log(`GET search | ${url}`);
-    const searchData = await axiosGet<SearchResult[]>(url);
+    const searchData = await axiosGet<SearchResult[]>(
+      url,
+      undefined,
+      isFilter ? 0 : 15 * 60_000,
+    );
     if (!searchData) return [];
+    if (isFilter && Array.isArray(searchData) && !searchData.length) {
+      confirmedMiss();
+      return [];
+    }
     const show = isFilter
       ? matchTitle(searchData, title, year, season, altTitle)
       : searchData;
@@ -662,7 +668,11 @@ export class KissKHScraperr extends BaseProvider {
   ): Promise<{ episodeId: string; kisskhDetail: KisskhDetail }> {
     const detail = await this.getDetail(seriesId.toString());
     const episodes = detail?.episodes ?? [];
-    if (!detail || detail.episodesCount === undefined || episodes.length === 0) {
+    if (
+      !detail ||
+      detail.episodesCount === undefined ||
+      episodes.length === 0
+    ) {
       throw new KisskhEpisodeError("No episode data found");
     }
     const episodeCount = detail.episodesCount;
@@ -684,12 +694,13 @@ export class KissKHScraperr extends BaseProvider {
     const url = this.getEpisodeUrl().replace("{id}", episodeId) + token;
     this.logger.log(`GET stream | ${sanitizeUrl(url)}`);
     try {
-      const stream = await axiosGet<StreamResponse>(url, { timeout: 15000 });
+      const stream = await axiosGet<StreamResponse>(url, { timeout: 15000 }, 0);
       if (!stream) {
         markKisskhUrlFail(url);
         return null;
       }
-      this.logger.log(`Stream Url | ${stream.Video}`);
+      if (this.logger.isDebugEnabled())
+        this.logger.debug(`Stream URL | ${sanitizeUrl(stream.Video)}`);
       markKisskhUrlSuccess(url);
       return stream;
     } catch (error) {
@@ -697,7 +708,7 @@ export class KissKHScraperr extends BaseProvider {
       if (error instanceof RateLimitError) {
         return { Video: RATE_LIMIT_DESCRIPTION };
       }
-      handleError(error, this.logger, `Fail to get stream`);
+      handleProviderError(error, this.logger, `Fail to get stream`);
       return null;
     }
   }
@@ -705,67 +716,45 @@ export class KissKHScraperr extends BaseProvider {
   private async _getSubtitles(
     episodeId: string,
     kisskhId: string,
-    episode?: number,
+    content: ContentDetail,
   ): Promise<Subtitle[]> {
+    const { episode } = content;
     const token = await this._getToken(episodeId, this.subGuid);
     const subtitleUrl = this.getSubUrl().replace("{id}", episodeId) + token;
     this.logger.log(`GET subtitles | ${sanitizeUrl(subtitleUrl)}`);
-    const subtitleDatas = await axiosGet<SubResponse[]>(subtitleUrl);
+    const subtitleDatas = await axiosGet<SubResponse[]>(
+      subtitleUrl,
+      undefined,
+      TTL_MS.stream,
+    );
     if (!subtitleDatas) return [];
 
-    const decryptedSubtitleMap = new Map<string, string>();
-    const maybeSubtitles = await Promise.all(
-      subtitleDatas.map(async (subtitleData, index): Promise<Subtitle | null> => {
-        const lang =
-          iso639FromCountryCode(subtitleData.land as CountryCode) || "mul";
-        const src = subtitleData.src;
-        if (!src) return null;
-
-        if (this._needsDecryption(src)) {
-          const decryptedSubtitle = await getSetDecryptedSubtitle(src);
-          if (!decryptedSubtitle) {
-            return null;
-          }
-          const proxyUrl = this._createSubtitleUrl(src);
-          decryptedSubtitleMap.set(proxyUrl, decryptedSubtitle);
-          return {
-            id: `${this.name}-${index.toString()}`,
-            lang,
-            url: proxyUrl,
-            label: `${this.name}`,
-          };
-        }
-
-        return {
-          id: `${this.name}-${index.toString()}`,
-          lang,
-          url: src,
-          label: `${this.name}`,
-        };
-      }),
-    );
-
-    const subtitles = maybeSubtitles.filter((s): s is Subtitle => s !== null);
-
-    if (subtitles.length > 0 && ENV.DATABASE_ENABLED) {
-      const subtitleRows: SubtitleInsert[] = subtitles.map((sub) => {
-        const subtitleRow: SubtitleInsert = {
-          ...sub,
-          id: uuidv7(),
-          providerContentId: `${this.name}:${kisskhId}`,
-          season: "1",
-          episode: episode?.toString() ?? "1",
-          ttl: TTL_MS.stream,
-        };
-        const decrypted = decryptedSubtitleMap.get(sub.url);
-        if (decrypted !== undefined) subtitleRow.subtitle = decrypted;
-        return subtitleRow;
+    const subtitles: Subtitle[] = [];
+    subtitleDatas.forEach(({ land, src }, index) => {
+      if (!src || !isSafePublicUrl(src)) return;
+      subtitles.push({
+        id: `${this.name}-${index}`,
+        lang: iso639FromCountryCode(land as CountryCode) || "mul",
+        url: this._needsDecryption(src) ? this._createSubtitleUrl(src) : src,
+        label: this.name,
       });
-      await SubtitleService.syncSubtitles(
-        subtitleRows,
-        this.name,
+    });
+
+    if (subtitles.length && ENV.DATABASE_ENABLED) {
+      const rows: SubtitleInsert[] = subtitles.map((sub) => ({
+        ...sub,
+        id: uuidv7(),
+        providerContentId: `${this.name}:${kisskhId}`,
+        season: "1",
+        episode: String(episode ?? 1),
+        ttl: TTL_MS.stream,
+      }));
+      ProviderService.enqueueSync(
+        content,
         kisskhId,
-        episode,
+        this.name,
+        "subtitles",
+        () => SubtitleService.syncSubtitles(rows, this.name, kisskhId, episode),
       );
     }
     this.logger.log(`Subtitles found | ${subtitles.length}`);

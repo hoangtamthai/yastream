@@ -20,8 +20,12 @@ import {
   applyStreamInfoToRow,
   checkWorkingStream,
   parseInfo,
-  probeStreamInfo,
+  optionalStreamInfo,
 } from "../../utils/info.js";
+import { limitValidity, markIncomplete } from "../../utils/operation.js";
+import { writes } from "../background/queue.js";
+import { urlExpiry } from "./provider-results.js";
+import { validateLink } from "./validate-link.js";
 import { matchesHost } from "../../utils/url-validation.js";
 import RedirectService from "../redirect/redirect-service.js";
 
@@ -31,7 +35,8 @@ class StreamService {
   static async getStream(id: string) {
     const cacheKey = `stream:service:${id}`;
     const cached = cache.get(cacheKey);
-    if (cached) return cached as NonNullable<Awaited<ReturnType<typeof getStream>>>;
+    if (cached)
+      return cached as NonNullable<Awaited<ReturnType<typeof getStream>>>;
 
     const row = await getStream(id);
     if (!row) return undefined;
@@ -63,39 +68,45 @@ class StreamService {
         ? getCachedMap(hosterUrls, config)
         : null;
 
-    const metadataUpdates: Array<Promise<void>> = [];
-
-    const streams = await Promise.all(
+    const streams = await Promise.allSettled(
       streamsAndProvider.map(async (item, index) => {
         let url = item.stream.url;
         if (matchesHost(url, TICKCOUNTER_HOST)) {
           return undefined;
         }
         const ttl = item.stream.ttl;
-        const isExpired =
-          ttl !== null && item.stream.updatedAt.getTime() + ttl < Date.now();
         const provider = item.provider_content.provider;
         let info = parseInfo(item.stream);
-
-        if (isExpired && !isHosterUrl(url)) {
-          const probeInfo = await probeStreamInfo(url);
-          if (checkWorkingStream(probeInfo)) {
-            info = probeInfo!;
-            const nextTtl = Math.min(
-              Math.max(ttl, TTL_MS.stream) * 2,
+        if (!isHosterUrl(url)) {
+          const signedExpiry = urlExpiry(url);
+          if (signedExpiry <= Date.now()) return;
+          let expires =
+            ttl === null ? Infinity : item.stream.updatedAt.getTime() + ttl;
+          if (expires <= Date.now()) {
+            const checked = await validateLink(url);
+            if (!checked) return;
+            if (config.info && !checkWorkingStream(info)) {
+              info = optionalStreamInfo(url, undefined, checked) ?? info;
+            }
+            const extended = Math.min(
+              Math.max(ttl ?? 0, TTL_MS.stream) * 2,
               MAX_STREAM_TTL_MS,
             );
-            const updateFields: {
-              resolution?: string;
-              size?: string;
-              duration?: string;
-              ttl: number;
-            } = { ttl: nextTtl };
-            applyStreamInfoToRow(updateFields, info);
-            metadataUpdates.push(
-              updateStreamMetadata(item.stream.id, updateFields),
-            );
+            expires = Math.min(Date.now() + extended, signedExpiry);
+            const id = item.stream.id;
+            writes.enqueue("write", `validate:${id}`, async () => {
+              const fields: Parameters<typeof updateStreamMetadata>[1] = {
+                ttl: expires - Date.now(),
+              };
+              if (fields.ttl! <= 0) return;
+              applyStreamInfoToRow(fields, info);
+              await updateStreamMetadata(id, fields);
+              cache.delete(`stream:service:${id}`);
+            });
+          } else if (config.info && !checkWorkingStream(info)) {
+            info = optionalStreamInfo(url) ?? info;
           }
+          limitValidity(Math.min(expires, signedExpiry));
         }
 
         const streamSeason =
@@ -150,11 +161,11 @@ class StreamService {
       }),
     );
 
-    if (metadataUpdates.length > 0) {
-      await Promise.allSettled(metadataUpdates);
-    }
-
-    return streams.filter((s): s is NonNullable<typeof s> => s !== undefined);
+    const valid = streams.flatMap((result) =>
+      result.status === "fulfilled" && result.value ? [result.value] : [],
+    );
+    if (valid.length && valid.length !== streams.length) markIncomplete();
+    return valid;
   }
 
   static async getTotalStreams() {

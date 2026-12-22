@@ -18,6 +18,7 @@ const logger = new Logger("FUSE");
 
 export interface Search {
   title: string;
+  altTitle?: string;
 }
 
 const FUSE_OPTIONS: IFuseOptions<SearchItem<any>> = {
@@ -50,10 +51,13 @@ export function matchTitle<T extends Search>(
     );
   }
 
-  const searchList: SearchItem<T>[] = results.map((originalItem) => ({
-    original: originalItem,
-    normalizedTitle: normalize(originalItem.title),
-  }));
+  const searchList: SearchItem<T>[] = results.flatMap((original) => {
+    const titles = new Set([normalize(original.title)]);
+    if (original.altTitle) titles.add(normalize(original.altTitle));
+    return [...titles]
+      .filter(Boolean)
+      .map((normalizedTitle) => ({ original, normalizedTitle }));
+  });
 
   const searchTitles = createSearchList(title, season, year);
   if (altTitle) {
@@ -77,7 +81,10 @@ export function matchTitle<T extends Search>(
     }
   }
 
-  const fuse = new Fuse(searchList, FUSE_OPTIONS as IFuseOptions<SearchItem<T>>);
+  const fuse = new Fuse(
+    searchList,
+    FUSE_OPTIONS as IFuseOptions<SearchItem<T>>,
+  );
   const candidates: BestMatch<T>[] = [];
 
   for (const normalizedQuery of normalizedQueries) {
@@ -97,7 +104,11 @@ export function matchTitle<T extends Search>(
     (a, b) => (a.fuseResult.score ?? 1) - (b.fuseResult.score ?? 1),
   );
 
-  let bestRejected: { queryUsed: string; candidateTitle: string; tokenScore: number } | null = null;
+  let bestRejected: {
+    queryUsed: string;
+    candidateTitle: string;
+    tokenScore: number;
+  } | null = null;
   for (const candidate of candidates) {
     const candidateTitle = candidate.fuseResult.item.normalizedTitle;
     const tokenScore = token_sort_ratio(candidate.queryUsed, candidateTitle);

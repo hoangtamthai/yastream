@@ -15,7 +15,9 @@ export function formatStreamTitle(
 ) {
   let titleWithYear = title;
   if (year && !Number.isNaN(year)) {
-    titleWithYear = title.includes(year.toString()) ? title : `${title} ${year}`;
+    titleWithYear = title.includes(year.toString())
+      ? title
+      : `${title} ${year}`;
   }
 
   const displayHours = info?.hours ? `${info.hours} hours` : "";
@@ -30,9 +32,7 @@ export function formatStreamTitle(
   const formatTitle =
     season !== undefined
       ? `${title} S${season.toString().padStart(2, "0")}${
-          episode !== undefined
-            ? `E${episode.toString().padStart(2, "0")}`
-            : ""
+          episode !== undefined ? `E${episode.toString().padStart(2, "0")}` : ""
         }`
       : titleWithYear;
   const fullTitle = [formatTitle, displayTime, displaySizeResolution]
@@ -72,6 +72,7 @@ export function normalize(str: string) {
   let result = str
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
+    .normalize("NFC")
     .toLowerCase();
   for (const matchIgnore of SORTED_MATCH_IGNORES) {
     result = result.replaceAll(matchIgnore, "");
@@ -79,7 +80,7 @@ export function normalize(str: string) {
   return result
     .replace(/(\d+)(st|nd|rd|th)/g, "$1") // fix 2nd season -> 2 season
     .replace(/[\u2018\u2019\u00b4\u201a]/g, "'") // fix quotes
-    .replace(/[^a-z0-9\s']/g, " ") // only character, space and quote
+    .replace(/[^\p{L}\p{M}\p{N}\s']/gu, " ")
     .replace(/\s+/g, " ") // no extra spaces
     .trim();
 }
@@ -132,7 +133,9 @@ export function parseSizeToGb(sizeText: string): string {
   const trimmed = sizeText.trim();
   if (/gb/i.test(trimmed)) {
     const gb = parseFloat(trimmed.replace(/gb/i, "").trim());
-    return Number.isFinite(gb) && gb > 0 ? gb.toFixed(2).replace(/\.00$/, "") : "";
+    return Number.isFinite(gb) && gb > 0
+      ? gb.toFixed(2).replace(/\.00$/, "")
+      : "";
   }
   if (/mb/i.test(trimmed)) {
     const mb = parseFloat(trimmed.replace(/mb/i, "").trim());
