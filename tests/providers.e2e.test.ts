@@ -1,4 +1,12 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   cloneDefaultConfig,
   encodeConfig,
@@ -6,6 +14,13 @@ import {
 } from "../src/lib/manifest.js";
 import { Provider } from "../src/source/provider.js";
 import { cache } from "../src/utils/cache.js";
+import { ENV } from "../src/utils/env.js";
+import {
+  enrichment,
+  speculative,
+  writes,
+} from "../src/service/background/queue.js";
+import { tvdb } from "../src/source/tvdb.js";
 
 // ── Network boundary mocks (providers, addon handlers, and Hono router are REAL) ──
 const {
@@ -74,6 +89,18 @@ const TMDB_SQUID_GAME = {
     logos: [{ iso_639_1: "en", file_path: "/squid-logo.png" }],
     backdrops: [{ iso_639_1: "en", file_path: "/squid-backdrop.jpg" }],
   },
+};
+
+const TMDB_PREVIEW = {
+  id: 93405,
+  name: "Squid Game",
+  original_name: "오징어 게임",
+  original_language: "ko",
+  origin_country: ["KR"],
+  overview: TMDB_SQUID_GAME.overview,
+  first_air_date: "2021-09-17",
+  poster_path: "/squid-poster.jpg",
+  backdrop_path: "/squid-backdrop.jpg",
 };
 
 function setupUpstreamFixtures() {
@@ -152,14 +179,24 @@ function setupUpstreamFixtures() {
 
   mockAxiosGet.mockImplementation(async (url: string) => {
     // ── TMDB ──
-    if (url.includes("api.tmdb.org/3/find/tt10919420")) {
-      return { movie_results: [], tv_results: [TMDB_SQUID_GAME] };
+    if (
+      url.includes("api.tmdb.org/3/find/tt10919420") ||
+      url.includes("api.tmdb.org/3/find/383275")
+    ) {
+      return { movie_results: [], tv_results: [TMDB_PREVIEW] };
+    }
+    if (url.includes("api.tmdb.org/3/find/9999"))
+      return { tv_results: [], tv_episode_results: [TMDB_PREVIEW] };
+    if (url.includes("api.tmdb.org/3/tv/93405/external_ids")) {
+      return { id: 93405, ...TMDB_SQUID_GAME.external_ids };
     }
     if (url.includes("api.tmdb.org/3/tv/93405")) {
-      return TMDB_SQUID_GAME;
+      return url.includes("append_to_response")
+        ? TMDB_SQUID_GAME
+        : TMDB_PREVIEW;
     }
     if (url.includes("api.tmdb.org/3/search/tv")) {
-      return { results: [TMDB_SQUID_GAME] };
+      return { results: [TMDB_PREVIEW] };
     }
 
     // ── TVDB ──
@@ -502,7 +539,10 @@ function setupUpstreamFixtures() {
         </html>
       `;
     }
-    if (url.includes("blogger.com/feeds/") && url.includes("4857576768249632109")) {
+    if (
+      url.includes("blogger.com/feeds/") &&
+      url.includes("4857576768249632109")
+    ) {
       return {
         entry: {
           title: { $t: "Khmer Drama" },
@@ -542,6 +582,16 @@ function setupUpstreamFixtures() {
                 name: "Tập 01",
                 slug: "tap-01",
                 link_m3u8: "https://cdn.kkphim.example/dub/ep1.m3u8",
+              },
+            ],
+          },
+          {
+            server_name: "Additional audio",
+            server_data: [
+              {
+                name: "Tập 01",
+                slug: "tap-01",
+                link_m3u8: "https://cdn.kkphim.example/alt/ep1.m3u8",
               },
             ],
           },
@@ -590,6 +640,17 @@ describe("Stremio Addon E2E — All Providers", () => {
     setupUpstreamFixtures();
   });
 
+  afterEach(async () => {
+    await Promise.all([
+      enrichment.whenIdle(),
+      speculative.whenIdle(),
+      writes.whenIdle(),
+    ]);
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    ENV.PREFETCH_NEXT_EPISODE = false;
+  });
+
   afterAll(() => {
     stopCronJob();
   });
@@ -618,7 +679,8 @@ describe("Stremio Addon E2E — All Providers", () => {
       expect(
         custom.body.resources.some(
           (r: unknown) =>
-            r === "meta" || (typeof r === "object" && (r as any)?.name === "meta"),
+            r === "meta" ||
+            (typeof r === "object" && (r as any)?.name === "meta"),
         ),
       ).toBe(false);
 
@@ -979,7 +1041,7 @@ describe("Stremio Addon E2E — All Providers", () => {
   });
 
   describe("Provider: KKPhim", () => {
-    it("resolves IMDb -> TMDB -> KKPhim streams (Phụ đề & Thuyết Minh)", async () => {
+    it("keeps all KKPhim servers, including additional audio after the first two", async () => {
       const enc = makeEncodedConfig({
         catalog: [],
         stream: [Provider.KKPHIM],
@@ -990,12 +1052,15 @@ describe("Stremio Addon E2E — All Providers", () => {
         `/${enc}/stream/series/tt10919420:1:1.json`,
       );
       expect(stream.status).toBe(200);
-      expect(stream.body.streams).toHaveLength(2);
+      expect(stream.body.streams).toHaveLength(3);
       expect(stream.body.streams[0].url).toBe(
         "https://cdn.kkphim.example/sub/ep1.m3u8",
       );
       expect(stream.body.streams[1].url).toBe(
         "https://cdn.kkphim.example/dub/ep1.m3u8",
+      );
+      expect(stream.body.streams[2].url).toBe(
+        "https://cdn.kkphim.example/alt/ep1.m3u8",
       );
     });
   });
@@ -1036,6 +1101,305 @@ describe("Stremio Addon E2E — All Providers", () => {
       expect(stream.status).toBe(200);
       expect(stream.body.streams).toHaveLength(1);
       expect(stream.body.streams[0].name).toContain("mkvdrama");
+    });
+  });
+
+  describe("Performance and coverage", () => {
+    const urls = (text: string) =>
+      mockAxiosGet.mock.calls.filter(([url]) => url.includes(text));
+    const seriesPage = "/catalog/series/kisskh.series.Korean.json";
+
+    function twentyTitles() {
+      const fixture = mockAxiosGet.getMockImplementation()!;
+      mockAxiosGet.mockImplementation(async (url: string) => {
+        const { pathname, searchParams } = new URL(url);
+        if (pathname.endsWith("/DramaList/List")) {
+          const start = searchParams.get("status") === "1" ? 1 : 11;
+          return {
+            data: Array.from({ length: 10 }, (_, i) => ({
+              id: 30000 + start + i,
+              title: `Show ${start + i}`,
+              episodesCount: 10,
+              thumbnail: `https://images.example/${start + i}.jpg`,
+            })),
+          };
+        }
+        if (pathname.endsWith("/search/tv")) {
+          const name = searchParams.get("query")!;
+          const id = Number(name.split(" ")[1]);
+          return {
+            results: [
+              {
+                ...TMDB_PREVIEW,
+                id,
+                name,
+                original_name: name,
+                poster_path: `/${id}.jpg`,
+              },
+            ],
+          };
+        }
+        if (pathname.endsWith("/external_ids")) {
+          const id = Number(pathname.split("/")[3]);
+          return { id, imdb_id: `tt${1000000 + id}`, tvdb_id: id + 100 };
+        }
+        return fixture(url);
+      });
+    }
+
+    it("serves 20 native cards with just two list calls, then publishes artwork and reuses a zero-skip page", async () => {
+      twentyTitles();
+      const page = await stremioJson(seriesPage);
+      expect(page.body.metas).toHaveLength(20);
+      expect(page.body.metas[0].poster).toBe("https://images.example/1.jpg");
+      expect(mockAxiosGet).toHaveBeenCalledTimes(2);
+      expect(mockAxiosHead).not.toHaveBeenCalled();
+      await enrichment.whenIdle();
+      expect(urls("/search/tv")).toHaveLength(20);
+      expect(urls("/external_ids")).toHaveLength(0);
+      expect(urls("/3/tv/")).toHaveLength(0);
+      expect(mockAxiosHead).toHaveBeenCalledTimes(20);
+      mockAxiosGet.mockClear();
+      mockAxiosHead.mockClear();
+      const warm = await stremioJson(
+        "/catalog/series/kisskh.series.Korean/skip=0.json",
+      );
+      expect(warm.body.metas[0].poster).toContain(
+        "/tmdb/poster-default/series-1.jpg",
+      );
+      expect(warm.body.metas.map((m: { id: string }) => m.id)).toEqual(
+        page.body.metas.map((m: { id: string }) => m.id),
+      );
+      expect(mockAxiosGet).not.toHaveBeenCalled();
+      expect(mockAxiosHead).not.toHaveBeenCalled();
+    });
+
+    it("waits for IMDb mappings but defers poster checks and reuses known IDs", async () => {
+      twentyTitles();
+      const enc = makeEncodedConfig({
+        catalog: [Provider.KISSKH],
+        meta: false,
+      });
+      const page = await stremioJson(`/${enc}${seriesPage}`);
+      expect(page.body.metas).toHaveLength(20);
+      expect(page.body.metas[0].id).toBe("tt1000001");
+      expect(urls("/search/tv")).toHaveLength(20);
+      expect(urls("/external_ids")).toHaveLength(20);
+      expect(mockAxiosGet).toHaveBeenCalledTimes(42);
+      expect(mockAxiosHead).not.toHaveBeenCalled();
+      await enrichment.whenIdle();
+      expect(mockAxiosHead).toHaveBeenCalledTimes(20);
+      mockAxiosGet.mockClear();
+      const other = makeEncodedConfig({
+        catalog: [Provider.KISSKH],
+        meta: false,
+        nsfw: true,
+      });
+      await stremioJson(`/${other}${seriesPage}`);
+      expect(mockAxiosGet).toHaveBeenCalledTimes(2);
+    });
+
+    it("uses a KissBae slug without searching or loading detail, and reuses the movie page", async () => {
+      const enc = makeEncodedConfig({
+        catalog: [Provider.KISSBAE],
+        meta: true,
+      });
+      await stremioJson(`/${enc}/catalog/series/kissbae.series.Korean.json`);
+      await enrichment.whenIdle();
+      expect(urls("api.tmdb.org")).toHaveLength(0);
+      const path = `/${enc}/meta/series/kissbae:squid-game-93405.json`;
+      const pages = await Promise.all(
+        Array.from({ length: 10 }, () => stremioJson(path)),
+      );
+      expect(pages[0]!.body.meta.videos).toHaveLength(2);
+      expect(urls("kissbae.com/movie/")).toHaveLength(1);
+      expect(urls("kissbae.com/watch/")).toHaveLength(1);
+    });
+
+    it("shares catalog misses, deduplicates titles, and keeps adult art masked before and after enrichment", async () => {
+      const fixture = mockAxiosGet.getMockImplementation()!;
+      mockAxiosGet.mockImplementation(async (url: string) => {
+        if (url.includes("DramaList/List"))
+          return {
+            data: [
+              {
+                id: 13797,
+                title: "Squid Game",
+                thumbnail: "https://images.example/secret.jpg",
+                episodesCount: 1,
+              },
+            ],
+          };
+        return fixture(url);
+      });
+      const pages = await Promise.all(
+        Array.from({ length: 10 }, () => stremioJson(seriesPage)),
+      );
+      expect(urls("DramaList/List")).toHaveLength(2);
+      const first = pages[0]!.body.metas[0];
+      expect(first.poster).not.toContain("secret");
+      expect(first.background).toBe(first.poster);
+      await enrichment.whenIdle();
+      expect(urls("/search/tv")).toHaveLength(1);
+      expect(mockAxiosHead).not.toHaveBeenCalled();
+      expect((await stremioJson(seriesPage)).body.metas[0]).toEqual(first);
+    });
+
+    it("retains a stale page on refresh failure, coalesces readers, and respects hard expiry", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const page = await stremioJson(seriesPage);
+      await enrichment.whenIdle();
+      const warm = await stremioJson(seriesPage);
+      expect(page.body.metas.length).toBeGreaterThan(0);
+      vi.setSystemTime(Date.now() + 61 * 60_000);
+      mockAxiosGet.mockClear();
+      mockAxiosGet.mockResolvedValue(null);
+      const stale = await Promise.all(
+        Array.from({ length: 5 }, () => stremioJson(seriesPage)),
+      );
+      expect(stale.every((result) => result.body.cacheMaxAge === 0)).toBe(true);
+      expect(stale[0]!.body.metas).toEqual(warm.body.metas);
+      await enrichment.whenIdle();
+      expect(urls("DramaList/List")).toHaveLength(2);
+      vi.setSystemTime(Date.now() + 4 * 60 * 60_000);
+      expect((await stremioJson(seriesPage)).body.metas).toEqual([]);
+    });
+
+    it("lists ten protected tracks without downloading them and shares a selected track", async () => {
+      const fixture = mockAxiosGet.getMockImplementation()!;
+      mockAxiosGet.mockImplementation(async (url: string) => {
+        if (url.includes("/api/Sub/90011"))
+          return Array.from({ length: 10 }, (_, i) => ({
+            src: `https://sub.kisskh.example/90011-vi.txt?lang=${i}`,
+            land: "vi",
+          }));
+        return fixture(url);
+      });
+      const enc = makeEncodedConfig({ stream: [Provider.KISSKH] });
+      const path = `/${enc}/subtitles/series/kisskh:9001:1:1.json`;
+      const pages = await Promise.all(
+        Array.from({ length: 5 }, () => stremioJson(path)),
+      );
+      expect(urls("/api/Sub/90011")).toHaveLength(1);
+      expect(pages[0]!.body.subtitles).toHaveLength(10);
+      expect(urls("sub.kisskh.example")).toHaveLength(0);
+      const selected = new URL(pages[0]!.body.subtitles[4].url).pathname;
+      const responses = await Promise.all(
+        Array.from({ length: 5 }, (_, i) =>
+          stremio.request(selected, undefined, {
+            remoteIp: `10.96.0.${i + 1}`,
+          }),
+        ),
+      );
+      expect(await responses[0]!.text()).toContain("Hello");
+      expect(urls("sub.kisskh.example")).toHaveLength(1);
+      expect(urls("sub.kisskh.example")[0]![0]).toContain("lang=4");
+    });
+
+    it("isolates proxy credentials on simultaneous requests and marks those streams private", async () => {
+      const request = (mfpPass: string) => {
+        const enc = makeEncodedConfig({
+          stream: [Provider.KKPHIM],
+          info: false,
+          mfpUrl: "https://proxy.example",
+          mfpPass,
+        });
+        return stremioJson(`/${enc}/stream/series/tt10919420:1:1.json`);
+      };
+      const [a, b] = await Promise.all([request("alpha"), request("bravo")]);
+      expect(a.headers.get("cache-control")).toBe("private, no-store");
+      expect(
+        new URL(a.body.streams[0].url).searchParams.get("api_password"),
+      ).toBe("alpha");
+      expect(
+        new URL(b.body.streams[0].url).searchParams.get("api_password"),
+      ).toBe("bravo");
+    });
+
+    it("retries a missing provider without repeating successful work or caching a partial response", async () => {
+      const enc = makeEncodedConfig({
+        stream: [Provider.KISSBAE, Provider.ASIANTV],
+        info: false,
+      });
+      const path = `/${enc}/stream/series/tt10919420:1:1.json`;
+      const fixture = mockAxiosGet.getMockImplementation()!;
+      let broken = true;
+      mockAxiosGet.mockImplementation(async (url: string) =>
+        broken && url.includes("asiantv1.lol/api/ep/") ? null : fixture(url),
+      );
+      const first = await stremioJson(path);
+      expect(first.body.streams).toHaveLength(1);
+      expect(first.headers.get("cache-control")).toBe("no-store");
+      broken = false;
+      const next = await stremioJson(path);
+      expect(next.body.streams).toHaveLength(2);
+      expect(next.headers.get("cache-control")).toContain("max-age=");
+      expect(mockVidboltGet).toHaveBeenCalledTimes(2);
+    });
+
+    it("uses TVDB series find results and falls back when TMDB has no matching series", async () => {
+      const enc = makeEncodedConfig({
+        stream: [Provider.ASIANTV],
+        info: false,
+      });
+      const fallback = vi.spyOn(tvdb, "getDetailTvdb").mockResolvedValue({
+        title: "Squid Game",
+        year: 2021,
+        tvdbId: 9999,
+        type: "series",
+        id: "9999",
+      });
+      const found = await stremioJson(
+        `/${enc}/stream/series/tvdb:383275:1:1.json`,
+      );
+      expect(found.body.streams).toHaveLength(1);
+      expect(fallback).not.toHaveBeenCalled();
+      const missing = await stremioJson(
+        `/${enc}/stream/series/tvdb:9999:1:1.json`,
+      );
+      expect(missing.body.streams).toHaveLength(1);
+      expect(fallback).toHaveBeenCalledWith("9999", "series");
+      expect(urls("external_source=tvdb_id")).toHaveLength(2);
+    });
+
+    it("prefetches only the known next episode metadata, never its media", async () => {
+      const fixture = mockAxiosGet.getMockImplementation()!;
+      ENV.PREFETCH_NEXT_EPISODE = true;
+      mockAxiosGet.mockImplementation(async (url: string) => {
+        if (url.includes("api/episodes/55502"))
+          return {
+            episode: {
+              id: 55502,
+              servers: [{ eId: 88002, langName: "English Sub" }],
+            },
+          };
+        if (url.includes("api/ep/88002"))
+          return [
+            {
+              name: "second",
+              videourl: "https://cdn.example/ep2.m3u8",
+              videotype: 2,
+            },
+          ];
+        return fixture(url);
+      });
+      const enc = makeEncodedConfig({
+        stream: [Provider.ASIANTV],
+        info: false,
+      });
+      const path = `/${enc}/stream/series/asiantv:555:1:`;
+      await Promise.all([
+        stremioJson(path + "1.json"),
+        stremioJson(path + "1.json"),
+      ]);
+      await speculative.whenIdle();
+      expect(urls("api/episodes/55502")).toHaveLength(1);
+      expect(urls("api/ep/88002")).toHaveLength(0);
+      expect((await stremioJson(path + "2.json")).body.streams).toHaveLength(1);
+      await speculative.whenIdle();
+      expect(urls("api/episodes/55502")).toHaveLength(1);
+      expect(urls("api/episodes/55503")).toHaveLength(0);
+      expect(mockAxiosPost).not.toHaveBeenCalled();
     });
   });
 
