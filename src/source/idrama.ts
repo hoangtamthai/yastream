@@ -14,7 +14,7 @@ import { mapWithConcurrency } from "../utils/concurrency.js";
 import { IDRAMA_ORIGIN } from "../utils/constant.js";
 import { handleProviderError } from "../utils/error.js";
 import { formatStreamTitle, safeParseYear } from "../utils/format.js";
-import { urlExpiry } from "../service/resource/provider-results.js";
+import { urlExpiry } from "../utils/url-validation.js";
 import { limitValidity } from "../utils/operation.js";
 import { optionalStreamInfo } from "../utils/info.js";
 import { ContentDetail } from "./meta.js";

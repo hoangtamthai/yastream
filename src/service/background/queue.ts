@@ -11,6 +11,7 @@ export class TaskQueue {
   private readonly waiting: Task[] = [];
   private active = 0;
   private accepting = true;
+  private readonly shutdown = new AbortController();
   private readonly idle = new Set<() => void>();
 
   constructor(
@@ -28,7 +29,7 @@ export class TaskQueue {
     if (
       !this.accepting ||
       currentOperation()?.signal?.aborted ||
-      this.waiting.length >= this.maxWaiting
+      (this.active >= this.workers && this.waiting.length >= this.maxWaiting)
     ) {
       metrics.background?.inc({ task: kind, outcome: "dropped" });
       return false;
@@ -44,22 +45,32 @@ export class TaskQueue {
     while (this.active < this.workers && this.waiting.length) {
       const { kind, key, run } = this.waiting.shift()!;
       this.active++;
-      void withOperation({ background: true }, async () => {
-        try {
-          // Allow the caller to finish serializing its response before a worker
-          // performs CPU-intensive preparation or starts a new network request.
-          await new Promise<void>((resolve) => setImmediate(resolve));
-          await run();
-          metrics.background?.inc({ task: kind, outcome: "completed" });
-        } catch (error) {
-          metrics.background?.inc({ task: kind, outcome: "failed" });
-          logger.warn(`${kind} failed | ${formatError(error)}`);
-        } finally {
-          this.keys.delete(key);
-          this.active--;
-          this.pump();
-        }
-      });
+      // Probes own their subprocess and may be interrupted at shutdown.
+      // Shared metadata and foreground calls have independent lifetimes.
+      const signal =
+        kind === "probe" || kind === "changes"
+          ? this.shutdown.signal
+          : undefined;
+      void withOperation(
+        { background: true, ...(signal ? { signal } : {}) },
+        async () => {
+          try {
+            // Allow the caller to finish serializing its response before a worker
+            // performs CPU-intensive preparation or starts a new network request.
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            signal?.throwIfAborted();
+            await run();
+            metrics.background?.inc({ task: kind, outcome: "completed" });
+          } catch (error) {
+            metrics.background?.inc({ task: kind, outcome: "failed" });
+            logger.warn(`${kind} failed | ${formatError(error)}`);
+          } finally {
+            this.keys.delete(key);
+            this.active--;
+            this.pump();
+          }
+        },
+      );
     }
     if (this.active === 0) {
       for (const resolve of this.idle) resolve();
@@ -82,6 +93,7 @@ export class TaskQueue {
         resolve();
       };
       const timer = setTimeout(() => {
+        this.shutdown.abort();
         for (const item of this.waiting.splice(0)) {
           this.keys.delete(item.key);
           metrics.background?.inc({ task: item.kind, outcome: "dropped" });

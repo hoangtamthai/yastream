@@ -13,7 +13,7 @@ import { Prefix, UserConfig } from "../lib/manifest.js";
 import ProviderService from "../service/provider/provider-service.js";
 import SubtitleService from "../service/resource/subtitle-service.js";
 import { axiosGet } from "../utils/axios.js";
-import { TTL_MS } from "../utils/cache.js";
+import { cache, TTL_MS } from "../utils/cache.js";
 import { buildCatalogPage } from "../service/provider/catalog.js";
 import { ENV } from "../utils/env.js";
 import {
@@ -25,7 +25,11 @@ import {
 } from "../utils/error.js";
 import { formatStreamTitle, safeParseYear } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
-import { confirmedMiss, markIncomplete } from "../utils/operation.js";
+import {
+  confirmedMiss,
+  limitValidity,
+  markIncomplete,
+} from "../utils/operation.js";
 import {
   headerKey,
   optionalStreamInfo,
@@ -33,7 +37,7 @@ import {
   sanitizeRequestHeaders,
 } from "../utils/info.js";
 import { CountryCode, iso639FromCountryCode } from "../utils/language.js";
-import { isSafePublicUrl } from "../utils/url-validation.js";
+import { isSafePublicUrl, urlExpiry } from "../utils/url-validation.js";
 import { ContentDetail } from "./meta.js";
 import { BaseProvider, DeferCatalog } from "./provider.js";
 import { tmdb } from "./tmdb.js";
@@ -541,7 +545,11 @@ export class OnetouchtvScrapper extends BaseProvider {
       if (!episodeData) return [];
 
       const episodeParam = episodeData.playId || episode?.toString() || "1";
-      const episodeDetail = await this.getEpisode(episodeId, episodeParam);
+      const episodeDetail = await this.getEpisode(
+        episodeId,
+        episodeParam,
+        "track",
+      );
 
       const subtitles: Subtitle[] = (episodeDetail.result?.track ?? []).map(
         (source, index) => {
@@ -631,16 +639,31 @@ export class OnetouchtvScrapper extends BaseProvider {
     return detailData;
   }
 
-  async getEpisode(id: string, episode: string): Promise<OnetouchtvEpisode> {
+  async getEpisode(
+    id: string,
+    episode: string,
+    field: "sources" | "track" = "sources",
+  ): Promise<OnetouchtvEpisode> {
     const url = `${this.baseUrl}/vod/${encodeURIComponent(id)}/episode/${encodeURIComponent(episode)}`;
-    this.logger.log(`GET episode detail | ${url}`);
-    const detailData = await axiosGet<OnetouchtvEpisode>(
-      url,
-      undefined,
-      TTL_MS.stream,
-    );
-    if (!detailData) {
+    const key = `onetouchtv:episode:${url}`;
+    const cached = cache.getWithExpiry<OnetouchtvEpisode>(key);
+    if (cached?.value.result[field]?.length) {
+      limitValidity(cached.expiresAt);
+      return cached.value;
+    }
+    const detailData = await axiosGet<OnetouchtvEpisode>(url, undefined, 0);
+    if (!detailData?.result)
       throw new OnetouchEpisodeError("Failed to get episode detail");
+    const sources = detailData.result.sources ?? [];
+    const track = detailData.result.track ?? [];
+    if (sources.length || track.length) {
+      const expiresAt = Math.min(
+        Date.now() + TTL_MS.stream,
+        ...sources.map((source) => urlExpiry(source.url)),
+        ...track.map((sub) => urlExpiry(sub.file)),
+      );
+      limitValidity(expiresAt);
+      cache.set(key, detailData, expiresAt - Date.now());
     }
     return detailData;
   }

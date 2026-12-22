@@ -86,7 +86,7 @@ export function providerMapping(
 function remember(
   item: CatalogInput,
   detail: ContentDetail,
-  ttl = TTL_MS.content,
+  ttl = TTL_MS.provider,
   persisted = false,
 ) {
   cache.set(
@@ -160,28 +160,26 @@ async function localMatches(items: CatalogInput[]) {
 
 function savePage(items: CatalogInput[], results: Map<string, ContentDetail>) {
   if (!ENV.DATABASE_ENABLED) return;
-  const rows = items.filter((input) => {
-    if (!input.saveToDb) return false;
-    const saved = cache.get<Match>(identity(input));
-    return !saved?.persisted || saved.detail !== results.get(identity(input));
+  const rows = items.flatMap((input) => {
+    if (!input.saveToDb) return [];
+    const key = identity(input);
+    const detail = results.get(key);
+    // An unmatched card must not refresh the previous parent if a provider
+    // has reused its ID for a different title.
+    if (!detail?.tmdbId) return [];
+    const saved = cache.get<Match>(key);
+    if (saved?.persisted && saved.detail === detail) return [];
+    return [{ input, key, detail, parent: `${input.type}:${detail.tmdbId}` }];
   });
   if (!rows.length) return;
   const key = hashSHA256(
     JSON.stringify(
-      rows.map((item) => [
-        identity(item),
-        results.get(identity(item))?.tmdbId,
-        results.get(identity(item))?.imdbId,
-      ]),
+      rows.map(({ key, parent, detail }) => [key, parent, detail.imdbId]),
     ),
   );
   writes.enqueue("write", `page:${key}`, async () => {
-    const parents = rows.flatMap((input) => {
-      const detail = results.get(identity(input));
-      return detail?.tmdbId ? [detail] : [];
-    });
     const distinct = new Map(
-      parents.map((parent) => [`${parent.type}:${parent.tmdbId}`, parent]),
+      rows.map(({ parent, detail }) => [parent, detail]),
     );
     const saved = await upsertContentsByTmdb(
       [...distinct.values()],
@@ -190,27 +188,28 @@ function savePage(items: CatalogInput[], results: Map<string, ContentDetail>) {
     const ids = new Map(
       saved.map((row) => [`${row.type}:${row.tmdbId}`, row.id]),
     );
+    const linked = rows.flatMap((row) => {
+      const contentId = ids.get(row.parent);
+      return contentId ? [{ ...row, contentId }] : [];
+    });
+    if (!linked.length) return;
     await upsertProviderContents(
-      rows.map((input) => {
-        const match = results.get(identity(input));
-        return {
-          id: nativeId(input),
-          title: input.title,
-          type: input.type,
-          provider: input.provider,
-          externalId: input.externalId,
-          image: input.sitePoster || null,
-          ttl: TTL_MS.provider,
-          contentId: ids.get(`${input.type}:${match?.tmdbId}`) ?? null,
-          year: safeParseYear(input.year || match?.year),
-        };
-      }),
+      linked.map(({ input, contentId, detail }) => ({
+        id: nativeId(input),
+        title: input.title,
+        type: input.type,
+        provider: input.provider,
+        externalId: input.externalId,
+        image: input.sitePoster || null,
+        ttl: TTL_MS.provider,
+        contentId,
+        year: safeParseYear(input.year || detail.year),
+      })),
     );
     // Never mark an entry written if the cache was refreshed during this task.
-    for (const input of rows) {
-      const match = cache.get<Match>(identity(input));
-      if (match && match.detail === results.get(identity(input)))
-        match.persisted = true;
+    for (const { key, detail } of linked) {
+      const match = cache.get<Match>(key);
+      if (match?.detail === detail) match.persisted = true;
     }
   });
 }

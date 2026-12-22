@@ -21,7 +21,7 @@ import {
   recordFailure,
   timeRemaining,
 } from "../utils/operation.js";
-import { urlExpiry } from "../service/resource/provider-results.js";
+import { urlExpiry } from "../utils/url-validation.js";
 import { axiosGet } from "../utils/axios.js";
 import { cache, TTL_MS } from "../utils/cache.js";
 import { buildCatalogPage, CatalogInput } from "../service/provider/catalog.js";
@@ -390,7 +390,13 @@ export class KissbaeScraper extends BaseProvider {
         tsdbUrl(tmdbId, content.type, content.season, content.episode),
       );
       const subs = this.tsdbSubtitles(data);
-      if (subs.length > 0) cache.set(cacheKey, subs, TTL_MS.stream);
+      if (subs.length) {
+        const expires = Math.min(
+          Date.now() + TTL_MS.stream,
+          ...subs.map((sub) => urlExpiry(sub.url)),
+        );
+        cache.set(cacheKey, subs, expires - Date.now());
+      }
       return subs;
     } catch (error) {
       handleProviderError(

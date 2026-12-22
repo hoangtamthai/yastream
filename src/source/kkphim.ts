@@ -4,7 +4,7 @@ import { axiosGet } from "../utils/axios.js";
 import { handleProviderError } from "../utils/error.js";
 import { formatStreamTitle } from "../utils/format.js";
 import { limitValidity, markIncomplete } from "../utils/operation.js";
-import { urlExpiry } from "../service/resource/provider-results.js";
+import { urlExpiry } from "../utils/url-validation.js";
 import { optionalStreamInfo } from "../utils/info.js";
 import { CountryCode, iso639FromCountryCode } from "../utils/language.js";
 import { getMediaflowproxyM3u8Url } from "../utils/mediaflowproxy.js";

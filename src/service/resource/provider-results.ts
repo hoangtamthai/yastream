@@ -4,6 +4,7 @@ import { cache, cacheEvent, TTL_MS } from "../../utils/cache.js";
 import { createSingleflight } from "../../utils/concurrency.js";
 import { ENV } from "../../utils/env.js";
 import { handleError, providerFailure } from "../../utils/error.js";
+import { urlExpiry } from "../../utils/url-validation.js";
 import { Logger } from "../../utils/logger.js";
 import {
   currentOperation,
@@ -146,23 +147,6 @@ export async function callProvider<T>(
       (performance.now() - started) / 1000,
     );
   }
-}
-
-// A signed URL with an explicit epoch must never extend the lifetime of a
-// provider result, an aggregate or a downstream HTTP response.
-export function urlExpiry(url: string) {
-  if (!url?.includes("?")) return Infinity;
-  try {
-    const params = new URL(url).searchParams;
-    const raw =
-      params.get("expires") ?? params.get("Expires") ?? params.get("exp");
-    if (raw && /^\d{10}(?:\d{3})?$/.test(raw)) {
-      return Number(raw) * (raw.length === 10 ? 1000 : 1);
-    }
-  } catch {
-    // Relative and opaque links have no known expiry.
-  }
-  return Infinity;
 }
 
 type Link = { url?: string | undefined };

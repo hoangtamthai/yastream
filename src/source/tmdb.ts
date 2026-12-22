@@ -4,7 +4,14 @@ import { axiosGet } from "../utils/axios.js";
 import { cache, cacheEvent, TTL_MS } from "../utils/cache.js";
 import { createSingleflight } from "../utils/concurrency.js";
 import { hashSHA256 } from "../utils/crypto.js";
-import { markIncomplete, operationSignal } from "../utils/operation.js";
+import {
+  currentOperation,
+  markIncomplete,
+  Operation,
+  operationSignal,
+  recordFailure,
+  withOperation,
+} from "../utils/operation.js";
 import { TMDB_HOST } from "../utils/constant.js";
 import { ENV } from "../utils/env.js";
 import { handleError, TmdbError } from "../utils/error.js";
@@ -110,8 +117,20 @@ const path = (type: ContentType) => (type === "series" ? "tv" : "movie");
 const keyFor = (type: ContentType, id: string | number) =>
   `tmdb:${language}:${media(type)}:${id}`;
 
-function shared<T>(key: string, load: () => Promise<T>) {
-  return operationSignal() ? load() : once(key, load);
+async function shared<T>(key: string, load: () => Promise<T>) {
+  if (operationSignal()) return load();
+  // Keep the lookup outcome separate from other titles on the initiating
+  // page. Every page sharing a failed search must remain eligible to retry.
+  const { value, operation } = await once(key, async () => {
+    const operation: Operation = {
+      background: currentOperation()?.background ?? false,
+    };
+    const value = await withOperation(operation, load);
+    return { value, operation };
+  });
+  if (operation.failure) recordFailure(operation.failure);
+  if (operation.incomplete) markIncomplete();
+  return value;
 }
 
 function chooseCandidate(

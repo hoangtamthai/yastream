@@ -11,6 +11,7 @@ import {
   Subtitle,
   SubtitlesHandlerArgs,
 } from "@stremio-addon/sdk";
+import { onCacheReadError } from "../db/query/helpers.js";
 import { upsertProviderContent } from "../db/queries.js";
 import { ProviderContentInsert } from "../db/schema/provider_content.js";
 import { initJobs } from "../service/job/job.js";
@@ -236,7 +237,7 @@ async function resolveMetaContent(
           contentType,
           lookup,
           seasonNum,
-        );
+        ).catch(onCacheReadError);
         if (dbContent) {
           resolved = dbContent;
           if (prefix === "imdb") resolved.imdbId = externalId;
@@ -296,7 +297,9 @@ async function resolveProviderContent(
           return { ...match, id: externalId, [spec.idField]: externalId };
         }
         const row =
-          await ProviderService.getProviderContentWithParent(providerContentId);
+          await ProviderService.getProviderContentWithParent(
+            providerContentId,
+          ).catch(onCacheReadError);
         const pc = row?.type === contentType ? row : null;
         const parentRecord = pc?.content;
         let resolved: ContentDetail | null = null;

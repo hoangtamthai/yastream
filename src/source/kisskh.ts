@@ -44,8 +44,11 @@ import {
   recordFailure,
   operationSignal,
 } from "../utils/operation.js";
-import { isSafePublicUrl, matchesHost } from "../utils/url-validation.js";
-import { urlExpiry } from "../service/resource/provider-results.js";
+import {
+  isSafePublicUrl,
+  matchesHost,
+  urlExpiry,
+} from "../utils/url-validation.js";
 import { ContentDetail } from "./meta.js";
 import { BaseProvider, DeferCatalog } from "./provider.js";
 import { tmdb } from "./tmdb.js";
@@ -725,13 +728,13 @@ export class KissKHScraperr extends BaseProvider {
     const subtitleDatas = await axiosGet<SubResponse[]>(
       subtitleUrl,
       undefined,
-      TTL_MS.stream,
+      0,
     );
     if (!subtitleDatas) return [];
 
     const subtitles: Subtitle[] = [];
     subtitleDatas.forEach(({ land, src }, index) => {
-      if (!src || !isSafePublicUrl(src)) return;
+      if (!src || !isSafePublicUrl(src) || urlExpiry(src) <= Date.now()) return;
       subtitles.push({
         id: `${this.name}-${index}`,
         lang: iso639FromCountryCode(land as CountryCode) || "mul",

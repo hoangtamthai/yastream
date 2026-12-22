@@ -9,10 +9,8 @@ import {
 import { Prefix, UserConfig } from "../lib/manifest.js";
 import { axiosGet } from "../utils/axios.js";
 import { speculative } from "../service/background/queue.js";
-import {
-  providerAvailable,
-  urlExpiry,
-} from "../service/resource/provider-results.js";
+import { providerAvailable } from "../service/resource/provider-results.js";
+import { urlExpiry } from "../utils/url-validation.js";
 import { createSingleflight } from "../utils/concurrency.js";
 import { ENV } from "../utils/env.js";
 import {

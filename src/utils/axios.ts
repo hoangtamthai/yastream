@@ -337,6 +337,7 @@ interface RetryResult<T> {
 }
 interface RetryFailure {
   ok: false;
+  cancelled: boolean;
   timedOut: boolean;
   lastError: unknown;
   isRateLimit: boolean;
@@ -461,8 +462,9 @@ async function executeWithRetry<T>(
     ok: false,
     lastError,
     isRateLimit,
+    cancelled: Boolean(callerSignal?.aborted && !controller.signal.aborted),
     timedOut:
-      combinedSignal.aborted || performance.now() - startTime >= budgetMs,
+      controller.signal.aborted || performance.now() - startTime >= budgetMs,
   };
 }
 
@@ -491,6 +493,9 @@ function buildUrlCacheKey(
 }
 
 function reportFailure(result: RetryFailure) {
+  // An operation deadline is recorded by its owner. A caller cancellation
+  // alone says nothing about the health of the upstream service.
+  if (result.cancelled) return recordFailure("cancelled");
   const error = result.lastError;
   const status =
     error instanceof AxiosError ? error.response?.status : undefined;
@@ -634,6 +639,7 @@ export async function axiosGet<T>(
     return result.value;
   }
   reportFailure(result);
+  if (result.cancelled) return null;
   if (result.isRateLimit) throw new RateLimitError(sanitizeUrl(url));
   logHttpFailure("GET", url, result.lastError);
   return null;
@@ -677,7 +683,7 @@ export async function axiosHead(
       return true;
     }
 
-    if (result.timedOut || result.isRateLimit) return false;
+    if (result.cancelled || result.timedOut || result.isRateLimit) return false;
     logHttpFailure("HEAD", url, result.lastError);
     const status =
       result.lastError instanceof AxiosError
@@ -707,8 +713,11 @@ export async function axiosPost<T>(
   const shouldCache = cacheClients.has(http) && cacheMs > 0;
   const urlKey = requestKey("post", url, config, postData);
   if (shouldCache) {
-    const cacheData = cache.get(urlKey);
-    if (cacheData !== null) return cacheData;
+    const cached = cache.getWithExpiry<T>(urlKey);
+    if (cached) {
+      limitValidity(cached.expiresAt);
+      return cached.value;
+    }
   }
 
   const reqTimeout = config?.timeout ?? 10000;
@@ -743,11 +752,13 @@ export async function axiosPost<T>(
   if (result.ok) {
     if (shouldCache) {
       cache.set(urlKey, result.value, cacheMs);
+      limitValidity(Date.now() + cacheMs);
     }
     return result.value;
   }
 
   reportFailure(result);
+  if (result.cancelled) return null;
   if (result.isRateLimit) {
     throw new RateLimitError(sanitizeUrl(url));
   }

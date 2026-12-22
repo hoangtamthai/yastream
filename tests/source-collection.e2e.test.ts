@@ -4,8 +4,8 @@ import {
   callProvider,
   collectSources,
   RequestTiming,
-  urlExpiry,
 } from "../src/service/resource/provider-results.js";
+import { urlExpiry } from "../src/utils/url-validation.js";
 import { Provider } from "../src/source/provider.js";
 import { cache } from "../src/utils/cache.js";
 import {
@@ -156,6 +156,24 @@ describe("full selected source collection", () => {
     );
   });
 
+  it("does not return a signed link that expires while another provider is still resolving", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_900_000_000_000);
+    const expiring = "https://cdn.example/early.m3u8?expires=1900000001";
+    expect(
+      urlExpiry(
+        `https://addon.example/subtitle/${encodeURIComponent(expiring)}`,
+      ),
+    ).toBe(1_900_000_001_000);
+    const result = collect(async (name) => {
+      if (name === Provider.ASIANTV) return [{ url: expiring }];
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      return [slow];
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await result).toEqual({ items: [slow] });
+  });
+
   it("only holds a confirmed no-match for 30 seconds, never a failure disguised as []", async () => {
     vi.useFakeTimers();
     const load = vi.fn(async () => {
@@ -259,6 +277,26 @@ describe("bounded shared work", () => {
     await expect(cancelled).rejects.toBeDefined();
     await Promise.all([first, low, high]);
     expect(events).toEqual(["first", "foreground", "background"]);
+  });
+
+  it("aborts an active probe and drops queued probes at the shutdown deadline", async () => {
+    const queue = new TaskQueue(1, 1);
+    const dropped = vi.fn(async () => {});
+    let signal: AbortSignal | undefined;
+    const started = new Promise<void>((ready) => {
+      queue.enqueue("probe", "first", async () => {
+        signal = currentOperation()!.signal!;
+        ready();
+        await new Promise<void>((resolve) =>
+          signal!.addEventListener("abort", () => resolve(), { once: true }),
+        );
+      });
+    });
+    await started;
+    queue.enqueue("probe", "other", dropped);
+    await queue.drain(5);
+    expect(signal?.aborted).toBe(true);
+    expect(dropped).not.toHaveBeenCalled();
   });
 
   it("coalesces tasks, bounds the queue and drains it before shutdown", async () => {

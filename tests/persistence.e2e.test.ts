@@ -155,6 +155,22 @@ describe("catalog mapping and persistence", () => {
     ]);
   });
 
+  it("does not refresh old provider mappings for unmatched titles or missing parent IDs", async () => {
+    vi.spyOn(db, "getCatalogMappings").mockResolvedValue([]);
+    vi.spyOn(tmdb, "searchPreview")
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(detail);
+    const parents = vi.spyOn(db, "upsertContentsByTmdb").mockResolvedValue([]);
+    const children = vi.spyOn(db, "upsertProviderContents").mockResolvedValue();
+    const items = [card, { ...card, externalId: "101", title: "Other" }];
+    const page = await buildCatalogPage(items, options);
+    expect(page.map((row) => row.id)).toEqual(["kisskh:100", "kisskh:101"]);
+    await writes.whenIdle();
+    expect(parents).toHaveBeenCalledTimes(1);
+    expect(parents.mock.calls[0]![0]).toHaveLength(1);
+    expect(children).not.toHaveBeenCalled();
+  });
+
   it("skips a child after parent failure and skips all persistence with the database disabled", async () => {
     const sync = vi
       .spyOn(ProviderService, "syncContentAndProvider")
@@ -203,6 +219,13 @@ describe("saved link validation", () => {
   const url = "https://media.example/main.m3u8";
   const request = () =>
     StreamService.getDbStreams("kisskh:100", 1, 1, "KissKH", options);
+
+  it("allows normal provider resolution when the optional DB cache is unavailable", async () => {
+    vi.spyOn(db, "getStreamsJoinProvider").mockRejectedValue(
+      new Error("offline database"),
+    );
+    expect(await request()).toEqual([]);
+  });
 
   it("uses fresh URLs with their remaining lifetime and no network call", async () => {
     vi.spyOn(db, "getStreamsJoinProvider").mockResolvedValue([

@@ -9,6 +9,7 @@ import { cache } from "../src/utils/cache.js";
 import { RateLimitError } from "../src/utils/error.js";
 import { normalize } from "../src/utils/format.js";
 import { headerKey, probeStreamInfo } from "../src/utils/info.js";
+import { Operation, withOperation } from "../src/utils/operation.js";
 
 const { get } = vi.hoisted(() => ({ get: vi.fn() }));
 vi.mock("../src/utils/axios.js", () => ({ axiosGet: get, axiosHead: vi.fn() }));
@@ -102,11 +103,18 @@ describe("TMDB metadata coverage", () => {
     expect(get).toHaveBeenCalledTimes(2);
   });
 
-  it("does not turn a rate limit into a cached miss", async () => {
+  it("marks every page waiting on a rate-limited search incomplete and retries on the next request", async () => {
     get
       .mockRejectedValueOnce(new RateLimitError("fixture"))
       .mockResolvedValueOnce({ results: [preview] });
-    expect(await tmdb.searchPreview("Signal", "series", 2016)).toBeNull();
+    const pages: Operation[] = [{}, { background: true }];
+    const results = await Promise.all(
+      pages.map((page) =>
+        withOperation(page, () => tmdb.searchPreview("Signal", "series", 2016)),
+      ),
+    );
+    expect(results).toEqual([null, null]);
+    expect(pages.every((page) => page.incomplete)).toBe(true);
     expect(get).toHaveBeenCalledTimes(1);
     expect((await tmdb.searchPreview("Signal", "series", 2016))?.tmdbId).toBe(
       111,
@@ -170,6 +178,36 @@ describe("playlist reuse", () => {
   const manifest =
     "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\nvariant.m3u8";
   const url = "https://cdn.example/master.m3u8";
+  it("refreshes the underlying OneTouchTV episode when a signed URL expires", async () => {
+    const source = new OnetouchtvScrapper(Provider.ONETOUCHTV);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(1_900_000_000_000);
+      get
+        .mockResolvedValueOnce({
+          result: {
+            sources: [{ url: `${url}?expires=1900000001` }],
+            track: null,
+          },
+        })
+        .mockResolvedValueOnce({
+          result: {
+            sources: [{ url: `${url}?expires=1900000020` }],
+            track: [],
+          },
+        });
+      await source.getEpisode("abc", "1");
+      await source.getEpisode("abc", "1");
+      expect(get).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(Date.now() + 1_001);
+      const refreshed = await source.getEpisode("abc", "1");
+      expect(refreshed.result.sources[0]?.url).toContain("1900000020");
+      expect(get).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps private headers separate and reuses an exact playlist snapshot", async () => {
     const headers = { Referer: "https://first.example" };
     const snapshot = {

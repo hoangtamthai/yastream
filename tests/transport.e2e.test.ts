@@ -76,6 +76,20 @@ describe("request lifecycle", () => {
     expect(send).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps caller cancellation separate from an upstream timeout", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const operation: Operation = {};
+    const result = await withOperation(operation, () =>
+      axiosGet("https://provider.example/cancelled", {
+        signal: controller.signal,
+      }),
+    );
+    expect(result).toBeNull();
+    expect(operation.failure).toBe("cancelled");
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("caps GET, HEAD and POST timeouts after user settings and skips retries outside the remaining budget", async () => {
     vi.useFakeTimers();
     const operation: Operation = {

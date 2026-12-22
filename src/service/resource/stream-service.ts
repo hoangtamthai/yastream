@@ -5,7 +5,7 @@ import {
   getStreamsJoinProvider,
   updateStreamMetadata,
 } from "../../db/queries.js";
-import { extractCount } from "../../db/query/helpers.js";
+import { extractCount, onCacheReadError } from "../../db/query/helpers.js";
 import { UserConfig } from "../../lib/manifest.js";
 import { getCachedMap } from "../../source/debrid/torbox.js";
 import {
@@ -24,9 +24,8 @@ import {
 } from "../../utils/info.js";
 import { limitValidity, markIncomplete } from "../../utils/operation.js";
 import { writes } from "../background/queue.js";
-import { urlExpiry } from "./provider-results.js";
 import { validateLink } from "./validate-link.js";
-import { matchesHost } from "../../utils/url-validation.js";
+import { matchesHost, urlExpiry } from "../../utils/url-validation.js";
 import RedirectService from "../redirect/redirect-service.js";
 
 const MAX_STREAM_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -55,7 +54,7 @@ class StreamService {
       id,
       season ?? 1,
       episode ?? 1,
-    );
+    ).catch(onCacheReadError);
     if (!streamsAndProvider || streamsAndProvider.length === 0) {
       return [];
     }
