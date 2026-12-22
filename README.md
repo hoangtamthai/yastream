@@ -57,13 +57,16 @@ docker run -d \
   tamthai/yastream:latest
 ```
 
-The .env file require only two key TMDB and TVDB.
-The other value are optional with the default value written after | e.g. default PORT is 55913.
-Example [env file](.env.example)
+Set `TMDB_API_KEY` to a TMDB read access token. Set `TVDB_API_KEY` to enable the TVDB fallback.
+See the [example environment file](.env.example) for defaults and the [performance guide](docs/performance.md) for catalog caching, provider limits and metrics.
 
 ## Development
 
 To help with adding more providers, you can directly contact me.
+
+### GitHub Actions runners
+
+[PR verification](.github/workflows/docker-publish.yml) requests a [Jog runner](https://usejog.com/docs/runners/#public-repositories) for same-repository PRs by owners, members and collaborators. Other PRs use `ubuntu-latest`. Docker publishing and Komodo deployments always use GitHub-hosted runners.
 
 ### Start the source
 

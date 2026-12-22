@@ -1,15 +1,13 @@
 import { cache, TTL_MS } from "../cache.js";
 import { createSemaphore, createSingleflight } from "../concurrency.js";
 import { hashSHA256 } from "../crypto.js";
+import { operationSignal, recordFailure, timeRemaining } from "../operation.js";
 import { ENV } from "../env.js";
 import { FlareSolverrError } from "../error.js";
 import { formatError, Logger, sanitizeUrl } from "../logger.js";
 
 export type CMD =
-  | "request.get"
-  | "request.post"
-  | "sessions.create"
-  | "sessions.destroy";
+  "request.get" | "request.post" | "sessions.create" | "sessions.destroy";
 
 export type CookieSameSite = "Strict" | "Lax" | "None";
 export type CookiePriority = "Low" | "Medium" | "High";
@@ -83,7 +81,7 @@ async function requestFlareSolverr(
         cmd,
         url,
         session,
-        maxTimeout: MAX_TIMEOUT,
+        maxTimeout: Math.min(MAX_TIMEOUT, timeRemaining()),
         waitInSeconds,
         disableMedia: true,
       };
@@ -93,12 +91,20 @@ async function requestFlareSolverr(
       const result = await sendFlareSolverr(payload);
       const status = result.solution?.status ?? 0;
       if (!result.solution?.response || status < 200 || status >= 300) {
+        recordFailure(
+          status === 429
+            ? "limited"
+            : status < 500 && status > 0
+              ? "unavailable"
+              : "failed",
+        );
         return null;
       }
 
       cache.set(cacheKey, result, TTL_MS.stream);
       return result;
     } catch (error) {
+      recordFailure(operationSignal()?.aborted ? "timeout" : "failed");
       logger.error(
         `FlareSolverr request failed | ${sanitizeUrl(url)} | ${formatError(error)}`,
       );
@@ -106,7 +112,7 @@ async function requestFlareSolverr(
     }
   };
 
-  if (cmd === "request.get") {
+  if (cmd === "request.get" && !operationSignal()) {
     return flareSingleflight(cacheKey, exec);
   }
   return exec();
@@ -155,7 +161,7 @@ export async function sendFlareSolverr(
       method: "POST",
       headers,
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: operationSignal(AbortSignal.timeout(timeoutMs))!,
     });
     if (!res.ok) {
       await res.body?.cancel();
@@ -166,5 +172,5 @@ export async function sendFlareSolverr(
       throw new FlareSolverrError(`Request failed: ${data.message}`);
     }
     return data;
-  });
+  }, operationSignal());
 }

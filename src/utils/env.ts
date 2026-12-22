@@ -128,6 +128,13 @@ const envSchema = z.object({
   ),
   // Cache warming
   WARM_CACHE: booleanEnv(true),
+  PREFETCH_NEXT_EPISODE: booleanEnv(false),
+  TMDB_CONCURRENCY: numberEnv(5, 1, 32),
+  TMDB_SYNC_CHANGES: booleanEnv(false),
+  // Zero preserves the existing per-request timeouts on every selected source.
+  PROVIDER_TIMEOUT_MS: numberEnv(0, 0, 300_000),
+  PROVIDER_CIRCUIT_BREAKER: booleanEnv(false),
+  CATALOG_LAZY_ENRICHMENT: booleanEnv(true),
   // Rate limit
   CATALOG_WINDOW_MINUTES: numberEnv(10, 1),
   CATALOG_REQUEST_LIMIT: numberEnv(20, 1),

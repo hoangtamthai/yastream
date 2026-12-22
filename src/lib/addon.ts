@@ -11,9 +11,20 @@ import {
   Subtitle,
   SubtitlesHandlerArgs,
 } from "@stremio-addon/sdk";
+import { onCacheReadError } from "../db/query/helpers.js";
 import { upsertProviderContent } from "../db/queries.js";
 import { ProviderContentInsert } from "../db/schema/provider_content.js";
 import { initJobs } from "../service/job/job.js";
+import { writes } from "../service/background/queue.js";
+import { providerMapping } from "../service/provider/catalog.js";
+import { catalogPage } from "../service/resource/catalog-service.js";
+import { ENV } from "../utils/env.js";
+import {
+  callProvider,
+  collectSources,
+  RequestTiming,
+  sharedResource,
+} from "../service/resource/provider-results.js";
 import ProviderService from "../service/provider/provider-service.js";
 import { AsiantvScraper } from "../source/asiantv.js";
 import { IDramaScraper } from "../source/idrama.js";
@@ -26,7 +37,7 @@ import { OnetouchtvScrapper } from "../source/onetouchtv.js";
 import { BaseProvider, Provider } from "../source/provider.js";
 import { tmdb } from "../source/tmdb.js";
 import { tvdb } from "../source/tvdb.js";
-import { cache, TTL_MS, TTL_SECS } from "../utils/cache.js";
+import { cache, cacheEvent, TTL_MS } from "../utils/cache.js";
 import { createSingleflight } from "../utils/concurrency.js";
 import { hashSHA256 } from "../utils/crypto.js";
 import { handleError } from "../utils/error.js";
@@ -46,7 +57,9 @@ export async function initAddonJobs() {
   await initJobs(mkvdrama);
 }
 
-const contentSingleflight = createSingleflight();
+const contentSingleflight = createSingleflight((key) =>
+  cacheEvent(key, "shared"),
+);
 const IMDB_ID_RE = /^tt\d+$/;
 const NUMERIC_ID_RE = /^\d+$/;
 
@@ -105,11 +118,7 @@ function withEpisodeInfo(
 }
 
 type ProviderKey =
-  | "kisskhId"
-  | "onetouchtvId"
-  | "asiantvId"
-  | "kissbaeId"
-  | "mkvdramaId";
+  "kisskhId" | "onetouchtvId" | "asiantvId" | "kissbaeId" | "mkvdramaId";
 
 interface ProviderResolverSpec {
   prefix: Prefix;
@@ -213,38 +222,42 @@ async function resolveMetaContent(
     content = await contentSingleflight<ContentDetail | null>(
       `meta:${contentKey}`,
       async () => {
-      const cached = cache.get(contentKey);
-      if (cached) return cached;
+        const cached = cache.get(contentKey);
+        if (cached) return cached;
 
-      const lookup: ContentId =
-        prefix === "imdb"
-          ? { imdbId: externalId }
-          : prefix === "tmdb"
-            ? { tmdbId: parseInt(externalId, 10) }
-            : { tvdbId: parseInt(externalId, 10) };
+        const lookup: ContentId =
+          prefix === "imdb"
+            ? { imdbId: externalId }
+            : prefix === "tmdb"
+              ? { tmdbId: parseInt(externalId, 10) }
+              : { tvdbId: parseInt(externalId, 10) };
 
-      let resolved: ContentDetail | null = null;
-      const dbContent = await ProviderService.getDbContent(
-        contentType,
-        lookup,
-        seasonNum,
-      );
-      if (dbContent) {
-        resolved = dbContent;
-        if (prefix === "imdb") resolved.imdbId = externalId;
-      } else if (prefix === "imdb") {
-        resolved = await tmdb.findDetailImdb(externalId, contentType);
-      } else if (prefix === "tmdb") {
-        resolved = await tmdb.getDetailTmdb(externalId, contentType);
-      } else {
-        resolved = await tvdb.getDetailTvdb(externalId, contentType);
-      }
+        let resolved: ContentDetail | null = null;
+        const dbContent = await ProviderService.getDbContent(
+          contentType,
+          lookup,
+          seasonNum,
+        ).catch(onCacheReadError);
+        if (dbContent) {
+          resolved = dbContent;
+          if (prefix === "imdb") resolved.imdbId = externalId;
+        } else if (prefix === "imdb") {
+          resolved = await tmdb.findDetailImdb(externalId, contentType);
+        } else if (prefix === "tmdb") {
+          resolved = await tmdb.getDetailTmdb(externalId, contentType, "basic");
+        } else {
+          resolved =
+            (contentType === "series"
+              ? await tmdb.findDetailTvdb(externalId, contentType)
+              : null) ?? (await tvdb.getDetailTvdb(externalId, contentType));
+        }
 
-      if (resolved) {
-        cache.set(contentKey, resolved, TTL_MS.content);
-      }
-      return resolved;
-    });
+        if (resolved) {
+          cache.set(contentKey, resolved, TTL_MS.content);
+        }
+        return resolved;
+      },
+    );
   }
 
   if (!content) {
@@ -263,6 +276,9 @@ async function resolveProviderContent(
 ): Promise<ContentDetail | null> {
   const contentType: ContentType = argsType === "series" ? "series" : "movie";
   const seasonNum = season ?? 1;
+  const providerContentId = `${spec.prefix}:${externalId}`;
+  const known = providersMap.get(spec.provider)?.getKnownTmdbId?.(externalId);
+  const match = providerMapping(providerContentId, contentType);
   const contentKey = `content:${spec.provider}:${contentType}:${externalId}:${seasonNum}`;
   let content: ContentDetail | null = cache.get(contentKey);
 
@@ -270,67 +286,94 @@ async function resolveProviderContent(
     content = await contentSingleflight<ContentDetail | null>(
       `prov:${contentKey}`,
       async () => {
-      const cached = cache.get(contentKey);
-      if (cached) return cached;
+        const cached = cache.get(contentKey);
+        if (cached) return cached;
 
-      const providerContentId = `${spec.prefix}:${externalId}`;
-      const pc =
-        await ProviderService.getProviderContentWithParent(providerContentId);
-      const parentRecord = pc?.content;
-      let resolved: ContentDetail | null = null;
-
-      if (parentRecord && parentRecord.providerContent.length > 0) {
-        const built = ProviderService.buildContentDetailFromRecord(
-          parentRecord,
-          contentType,
-          { [spec.idField]: externalId },
-          seasonNum,
-        );
-        if (built) {
-          logger.log(`Found DB content ${contentKey}`);
-          resolved = built;
+        if (
+          match?.year &&
+          !ENV.DATABASE_ENABLED &&
+          (!known || String(match.tmdbId) === known)
+        ) {
+          return { ...match, id: externalId, [spec.idField]: externalId };
         }
-      }
+        const row =
+          await ProviderService.getProviderContentWithParent(
+            providerContentId,
+          ).catch(onCacheReadError);
+        const pc = row?.type === contentType ? row : null;
+        const parentRecord = pc?.content;
+        let resolved: ContentDetail | null = null;
 
-      if (!resolved && pc) {
-        resolved = {
-          id: externalId,
-          [spec.idField]: externalId,
-          type: argsType,
-          title: pc.title,
-          year: pc.year,
-        };
-      } else if (!resolved) {
-        const fetched = await spec.fetchDetail(externalId);
-        if (!fetched) return null;
-        resolved = {
-          id: externalId,
-          [spec.idField]: externalId,
-          type: argsType,
-          title: fetched.title,
-          year: fetched.year,
-        };
-        const providerContentRow: ProviderContentInsert = {
-          id: `${spec.provider}:${externalId}`,
-          contentId: null,
-          provider: spec.provider,
-          externalId,
-          title: fetched.title,
-          year: fetched.year,
-          type: argsType,
-          image: fetched.image,
-          ttl: TTL_MS.content,
-        };
-        await upsertProviderContent(providerContentRow);
-      }
+        if (
+          parentRecord?.type === contentType &&
+          (!known || parentRecord.tmdbId === known) &&
+          parentRecord.providerContent.length > 0
+        ) {
+          const built = ProviderService.buildContentDetailFromRecord(
+            parentRecord,
+            contentType,
+            { [spec.idField]: externalId },
+            seasonNum,
+          );
+          if (built) {
+            logger.log(`Found DB content ${contentKey}`);
+            resolved = built;
+          }
+        }
 
-      cache.set(contentKey, resolved, TTL_MS.content);
-      return resolved;
-    });
+        if (!resolved && pc) {
+          resolved = {
+            id: externalId,
+            [spec.idField]: externalId,
+            type: argsType,
+            title: pc.title,
+            year: pc.year,
+          };
+        } else if (!resolved) {
+          const { value: fetched } = await callProvider(
+            "resolve",
+            spec.provider,
+            () => spec.fetchDetail(externalId),
+            Boolean,
+          );
+          if (!fetched) return null;
+          resolved = {
+            id: externalId,
+            [spec.idField]: externalId,
+            type: argsType,
+            title: fetched.title,
+            year: fetched.year,
+          };
+          const providerContentRow: ProviderContentInsert = {
+            id: `${spec.provider}:${externalId}`,
+            contentId: null,
+            provider: spec.provider,
+            externalId,
+            title: fetched.title,
+            year: fetched.year,
+            type: argsType,
+            image: fetched.image,
+            ttl: TTL_MS.content,
+          };
+          if (ENV.DATABASE_ENABLED)
+            writes.enqueue("write", `provider:${providerContentRow.id}`, () =>
+              upsertProviderContent(providerContentRow),
+            );
+        }
+
+        cache.set(contentKey, resolved, TTL_MS.content);
+        return resolved;
+      },
+    );
     if (!content) return null;
   }
 
-  return withEpisodeInfo(content, season, episode, true);
+  const merged =
+    match && (!known || String(match.tmdbId) === known)
+      ? { ...match, ...content }
+      : { ...content };
+  if (known) merged.tmdbId = Number(known);
+  return withEpisodeInfo(merged, season, episode, true);
 }
 
 async function getContent(
@@ -364,26 +407,32 @@ async function getContent(
     return resolveMetaContent("tvdb", externalId, contentType, season, episode);
   }
   if (prefix === Prefix.IDRAMA) {
-    const contentKey = `content:idrama:${externalId}`;
+    const contentKey = `content:idrama:${contentType}:${externalId}`;
     let content: ContentDetail | null = cache.get(contentKey);
     if (!content) {
       content = await contentSingleflight<ContentDetail | null>(
         `idrama:${contentKey}`,
         async () => {
-        const cached = cache.get(contentKey);
-        if (cached) return cached;
-        const detail = await idrama.getStreamDetail(externalId);
-        if (!detail) return null;
-        const resolved: ContentDetail = {
-          id: externalId,
-          idramaId: externalId,
-          title: detail.title,
-          year: detail.year,
-          type: args.type,
-        };
-        cache.set(contentKey, resolved, TTL_MS.content);
-        return resolved;
-      });
+          const cached = cache.get(contentKey);
+          if (cached) return cached;
+          const { value: detail } = await callProvider(
+            "resolve",
+            Provider.IDRAMA,
+            () => idrama.getStreamDetail(externalId),
+            Boolean,
+          );
+          if (!detail) return null;
+          const resolved: ContentDetail = {
+            id: externalId,
+            idramaId: externalId,
+            title: detail.title,
+            year: detail.year,
+            type: args.type,
+          };
+          cache.set(contentKey, resolved, TTL_MS.content);
+          return resolved;
+        },
+      );
       if (!content) return null;
     }
     return withEpisodeInfo(content, season, episode, true);
@@ -397,11 +446,11 @@ async function getContent(
 export async function buildCatalogHandler(
   args: AddonCatalogHandlerArgs,
   config: UserConfig = defaultConfig,
+  timing = new RequestTiming(),
 ): Promise<{ metas: MetaPreview[] } & Cache> {
   logger.log(`Catalog | ${args.id}`);
   try {
-    const { id, type } = args;
-    const { skip, search } = args.extra;
+    const { id } = args;
     const [prefix] = id.split(".");
     if (!prefix) return { metas: [] };
 
@@ -416,23 +465,7 @@ export async function buildCatalogHandler(
       return { metas: [] };
     }
 
-    const posterKey =
-      config.poster === "custom" && config.posterUrl
-        ? `custom:${hashSHA256(config.posterUrl)}`
-        : config.poster;
-    const catalogKey = `catalog:${type}:${id}:${skip}:${search}:${config.nsfw}:${posterKey}:${config.meta}`;
-    const cacheCatalog = cache.get(catalogKey);
-    if (cacheCatalog) return cacheCatalog;
-
-    const metas = search
-      ? await provider.searchCatalog(args, config)
-      : await provider.getCatalog(args, config);
-    const metaPreviews: { metas: MetaPreview[] } & Cache = { metas };
-    if (metas.length > 0) {
-      metaPreviews.cacheMaxAge = 2 * 60 * 60;
-      cache.set(catalogKey, metaPreviews, 4 * 60 * 60 * 1000);
-    }
-    return metaPreviews;
+    return await catalogPage(provider, args, config, timing);
   } catch (error) {
     handleError(error, logger, `Catalog handler failed (${args.id})`);
     return { metas: [] };
@@ -442,6 +475,7 @@ export async function buildCatalogHandler(
 export async function buildMetaHandler(
   args: MetaHandlerArgs,
   config: UserConfig = defaultConfig,
+  timing = new RequestTiming(),
 ): Promise<{ meta: MetaDetail } & Cache> {
   logger.log(`Meta | ${args.id}`);
   const { id, type } = args;
@@ -474,22 +508,37 @@ export async function buildMetaHandler(
     }
 
     const metaKey = `meta:${type}:${id}`;
-    const cacheMeta = cache.get(metaKey);
-    if (cacheMeta) return cacheMeta;
-
-    const content = await getContent(args);
-    if (!content) return defaultMeta;
-
-    const detail = await provider.getMeta(content, args.type);
-    if (detail) {
-      const result: { meta: MetaDetail } & Cache = {
-        meta: detail,
-        cacheMaxAge: 1 * 60 * 60,
+    function readMeta() {
+      const hit = cache.getWithExpiry<MetaDetail>(metaKey);
+      if (!hit) return;
+      timing.state = "hit";
+      return {
+        meta: hit.value,
+        cacheMaxAge: Math.min(
+          3600,
+          Math.floor((hit.expiresAt - Date.now()) / 1000),
+        ),
       };
-      cache.set(metaKey, result, 4 * 60 * 60 * 1000);
-      return result;
     }
-    return defaultMeta;
+    return (
+      readMeta() ??
+      (await sharedResource(metaKey, timing, async () => {
+        const hit = readMeta();
+        if (hit) return hit;
+        const content = await getContent(args);
+        if (!content) return defaultMeta;
+        const { value: detail, operation } = await callProvider(
+          "meta",
+          provider.name,
+          () => provider.getMeta(content, args.type),
+          Boolean,
+        );
+        if (!detail) return defaultMeta;
+        if (operation.failure || operation.incomplete) return { meta: detail };
+        cache.set(metaKey, detail, TTL_MS.provider);
+        return { meta: detail, cacheMaxAge: 3600 };
+      }))
+    );
   } catch (error) {
     handleError(error, logger, `Meta handler failed (${args.id})`);
     return defaultMeta;
@@ -499,6 +548,7 @@ export async function buildMetaHandler(
 export async function buildStreamHandler(
   args: StreamHandlerArgs,
   config: UserConfig = defaultConfig,
+  timing = new RequestTiming(),
 ): Promise<{ streams: Stream[] } & Cache> {
   logger.log(`Stream | ${args.id}`);
   try {
@@ -510,46 +560,29 @@ export async function buildStreamHandler(
     );
     if (filteredProviders.length === 0) return { streams: [] };
 
-    const enabledProviders = [
-      ...new Set(filteredProviders.map((p) => p.name)),
-    ]
-      .sort()
-      .join(",");
-    const secretHash = hashSHA256(
-      `${config.tbKey}:${config.mfpUrl}:${config.mfpPass}`,
+    const scope = hashSHA256(
+      JSON.stringify([
+        args.type,
+        args.id,
+        config.info,
+        config.tbKey,
+        config.mfpUrl,
+        config.mfpPass,
+        config.ip,
+      ]),
     );
-    const streamKey = `streams:${args.type}:${args.id}:${enabledProviders}:${config.info}:${secretHash}`;
-    const cacheStreams = cache.get(streamKey);
-    if (cacheStreams) return cacheStreams;
-
-    const content = await getContent(args);
-    if (!content) return { streams: [] };
-
-    const results = await Promise.allSettled(
-      filteredProviders.map((provider) => provider.getStreams(content, config)),
+    const { items, ...policy } = await collectSources<Stream, ContentDetail>(
+      "stream",
+      scope,
+      filteredProviders.map((provider) => provider.name),
+      timing,
+      () => getContent(args),
+      (name, content) =>
+        providersMap.get(name)!.getStreams({ ...content }, config),
     );
-    const streams: Stream[] = [];
-    for (let i = 0; i < results.length; i++) {
-      const r = results[i]!;
-      if (r.status === "fulfilled") {
-        streams.push(...r.value);
-      } else {
-        handleError(
-          r.reason,
-          logger,
-          `Stream provider ${filteredProviders[i]?.name ?? "unknown"} failed (${args.id})`,
-        );
-      }
-    }
-
-    const notDone = streams.some((stream) => stream.url == undefined);
-    const streamResults: { streams: Stream[] } & Cache = { streams };
-    if (streams.length > 0 && !notDone) {
-      streamResults.cacheMaxAge = TTL_SECS.stream;
-      cache.set(streamKey, streamResults, TTL_MS.stream);
-    }
-    return streamResults;
+    return { streams: items, ...policy };
   } catch (error) {
+    timing.result = "failed";
     handleError(error, logger, `Streams handler failed (${args.id})`);
     return { streams: [] };
   }
@@ -558,55 +591,27 @@ export async function buildStreamHandler(
 export async function buildSubtitleHandler(
   args: SubtitlesHandlerArgs,
   config: UserConfig = defaultConfig,
+  timing = new RequestTiming(),
 ): Promise<{ subtitles: Subtitle[] } & Cache> {
   logger.log(`Subtitles | ${args.id}`);
   try {
-    const { id, type } = args;
-    const filteredProviders = filterProvider(
-      providers,
-      id,
-      config,
+    const sources = filterProvider(providers, args.id, config, "subtitles")
+      .filter(
+        (provider) =>
+          provider.getSubtitles !== BaseProvider.prototype.getSubtitles,
+      )
+      .map((provider) => provider.name);
+    if (!sources.length) return { subtitles: [] };
+    const scope = hashSHA256(JSON.stringify([args.type, args.id]));
+    const { items, ...policy } = await collectSources<Subtitle, ContentDetail>(
       "subtitles",
+      scope,
+      sources,
+      timing,
+      () => getContent(args),
+      (name, content) => providersMap.get(name)!.getSubtitles({ ...content }),
     );
-    if (filteredProviders.length === 0) return { subtitles: [] };
-
-    const enabledProviders = [
-      ...new Set(filteredProviders.map((p) => p.name)),
-    ]
-      .sort()
-      .join(",");
-    const subtitleKey = `subtitles:${type}:${id}:${enabledProviders}`;
-    const cacheAllSubtitles = cache.get(subtitleKey);
-    if (cacheAllSubtitles) return cacheAllSubtitles;
-
-    const content = await getContent(args);
-    if (content == null) return { subtitles: [] };
-
-    const results = await Promise.allSettled(
-      filteredProviders.map((provider) => provider.getSubtitles(content)),
-    );
-    const subsResults: Subtitle[] = [];
-    for (let i = 0; i < results.length; i++) {
-      const r = results[i]!;
-      if (r.status === "fulfilled") {
-        subsResults.push(...r.value);
-      } else {
-        handleError(
-          r.reason,
-          logger,
-          `Subtitle provider ${filteredProviders[i]?.name ?? "unknown"} failed (${args.id})`,
-        );
-      }
-    }
-
-    const subtitleResults: { subtitles: Subtitle[] } & Cache = {
-      subtitles: subsResults,
-    };
-    if (subsResults.length > 0) {
-      subtitleResults.cacheMaxAge = TTL_SECS.stream;
-      cache.set(subtitleKey, subtitleResults, TTL_MS.stream);
-    }
-    return subtitleResults;
+    return { subtitles: items, ...policy };
   } catch (error) {
     handleError(error, logger, `Subtitles handler failed (${args.id})`);
     return { subtitles: [] };

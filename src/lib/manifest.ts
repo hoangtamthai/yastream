@@ -157,7 +157,11 @@ export function decodeConfig(configBase64: string): UserConfig {
     const padded = normalized + "=".repeat(padLength);
     const decoded = Buffer.from(padded, "base64").toString("utf-8");
     const rawParsed: unknown = JSON.parse(decoded);
-    if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+    if (
+      !rawParsed ||
+      typeof rawParsed !== "object" ||
+      Array.isArray(rawParsed)
+    ) {
       return cloneDefaultConfig();
     }
 
@@ -212,7 +216,7 @@ export function decodeConfig(configBase64: string): UserConfig {
 }
 
 export function getMetaId(
-  config: UserConfig,
+  config: Pick<UserConfig, "meta">,
   providerId: string,
   imdbId?: string | null,
 ) {

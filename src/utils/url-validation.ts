@@ -53,6 +53,40 @@ export function matchesHost(url: string, host: string): boolean {
   }
 }
 
+// Recognize explicit Unix timestamps only. An opaque token or relative time
+// must not be interpreted as an already expired link.
+export function urlExpiry(url: string) {
+  if (!url || (!url.includes("?") && !url.includes("/subtitle/")))
+    return Infinity;
+  try {
+    let source = new URL(url);
+    // Unwrap only the routes Yastream generates. Other providers may use
+    // a "d" parameter for unrelated data.
+    let wrapped: string | null = null;
+    if (source.pathname.startsWith("/subtitle/")) {
+      wrapped = decodeURIComponent(source.pathname.slice("/subtitle/".length));
+    } else if (
+      source.pathname.endsWith("/proxy/hls/manifest.m3u8") ||
+      source.pathname.endsWith("/proxy/transcode/playlist.m3u8")
+    ) {
+      wrapped = source.searchParams.get("d");
+    }
+    if (wrapped && /^https?:\/\//i.test(wrapped)) source = new URL(wrapped);
+    const params = source.searchParams;
+    const raw =
+      params.get("expires") ??
+      params.get("Expires") ??
+      params.get("expire") ??
+      params.get("exp");
+    if (raw && /^\d{10}(?:\d{3})?$/.test(raw)) {
+      return Number(raw) * (raw.length === 10 ? 1000 : 1);
+    }
+  } catch {
+    // Relative or opaque link.
+  }
+  return Infinity;
+}
+
 /**
  * Checks if a URL's hostname (or dotted host) matches any of the given hosts or their subdomains.
  */
@@ -130,12 +164,7 @@ export function isSafePublicUrl(rawUrl: string): boolean {
       rawHost,
     );
     if (ipv4Match) {
-      if (
-        !ipv4Match[1] ||
-        !ipv4Match[2] ||
-        !ipv4Match[3] ||
-        !ipv4Match[4]
-      ) {
+      if (!ipv4Match[1] || !ipv4Match[2] || !ipv4Match[3] || !ipv4Match[4]) {
         return false;
       }
       const a = Number(ipv4Match[1]);

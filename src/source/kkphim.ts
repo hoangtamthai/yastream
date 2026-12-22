@@ -1,11 +1,11 @@
 import { Stream } from "@stremio-addon/sdk";
 import { UserConfig } from "../lib/manifest.js";
 import { axiosGet } from "../utils/axios.js";
-import { cache, TTL_MS } from "../utils/cache.js";
-import { hashMD5 } from "../utils/crypto.js";
-import { handleError } from "../utils/error.js";
+import { handleProviderError } from "../utils/error.js";
 import { formatStreamTitle } from "../utils/format.js";
-import { probeStreamInfo } from "../utils/info.js";
+import { limitValidity, markIncomplete } from "../utils/operation.js";
+import { urlExpiry } from "../utils/url-validation.js";
+import { optionalStreamInfo } from "../utils/info.js";
 import { CountryCode, iso639FromCountryCode } from "../utils/language.js";
 import { getMediaflowproxyM3u8Url } from "../utils/mediaflowproxy.js";
 import { ContentDetail } from "./meta.js";
@@ -30,12 +30,7 @@ export class KkphimScraper extends PhimBaseProvider {
     config: UserConfig,
   ): Promise<Stream[]> {
     try {
-      const { id, title, type, year, season, episode, tmdbId } = content;
-      const proxyHash = hashMD5(`${config.mfpUrl}:${config.mfpPass}`);
-      const streamKey = `streams:${type}:${this.name}:${id}:${year}:${season}:${episode}:${config.info}:${proxyHash}`;
-      const cacheStreams = cache.get(streamKey);
-      if (cacheStreams) return cacheStreams;
-
+      const { title, type, year, season, episode, tmdbId } = content;
       let data: KkphimShowResponse | null = null;
       if (tmdbId) {
         const url = `${this.baseUrl}/tmdb/${type === "series" ? "tv" : "movie"}/${tmdbId}`;
@@ -52,7 +47,7 @@ export class KkphimScraper extends PhimBaseProvider {
         index: number;
         serverName?: string;
       }> = [];
-      for (let i = 0; i < Math.min(data.episodes.length, 2); i++) {
+      for (let i = 0; i < data.episodes.length; i++) {
         const server = data.episodes[i];
         const matched = this.findEpisodeItem(server, type, episode);
         if (matched?.link_m3u8) {
@@ -69,12 +64,14 @@ export class KkphimScraper extends PhimBaseProvider {
       const settled = await Promise.allSettled(
         episodeEntries.map(async ({ item, index, serverName }) => {
           const link = item.link_m3u8;
-          this.logger.log(`Stream Url | ${link}`);
+          limitValidity(urlExpiry(link));
           // Probe original upstream URL instead of user-supplied MediaFlowProxy URL
-          const info = config.info ? await probeStreamInfo(link) : undefined;
+          const info = config.info ? optionalStreamInfo(link) : undefined;
           const proxyLink = getMediaflowproxyM3u8Url(link, config);
           const label =
-            serverName || (index === 0 ? "Phụ đề" : "Thuyết Minh");
+            serverName ||
+            ["Phụ đề", "Thuyết Minh"][index] ||
+            `Server ${index + 1}`;
           const formatTitle = formatStreamTitle(
             `${name} | ${label}`,
             year,
@@ -89,7 +86,7 @@ export class KkphimScraper extends PhimBaseProvider {
             behaviorHints: {
               countryWhitelist: [iso639FromCountryCode(CountryCode.vi)],
               notWebReady: true,
-              bingeGroup: `${this.displayName}-${index === 0 ? "subtitle" : "voiceover"}`,
+              bingeGroup: `${this.displayName}-${index}`,
               filename: `${formatTitle}-${this.name}`,
             },
           };
@@ -97,16 +94,21 @@ export class KkphimScraper extends PhimBaseProvider {
         }),
       );
 
+      if (settled.some((result) => result.status === "rejected"))
+        markIncomplete();
       const streams = settled
-        .filter((r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled")
+        .filter(
+          (r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled",
+        )
         .map((r) => r.value);
 
-      if (streams.length > 0) {
-        cache.set(streamKey, streams, TTL_MS.stream);
-      }
       return streams;
     } catch (error) {
-      handleError(error, this.logger, `Failed to get streams ${content.title}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Failed to get streams ${content.title}`,
+      );
       return [];
     }
   }
