@@ -135,6 +135,20 @@
                     <option value="kissbae.movie.US">US movie</option>
                     <option value="kissbae.series.US">US series</option>
                 </select>
+                <div class="config-item">
+                    <label for="catalog.anikoto">anikoto | Anime (Sub &amp; Dub)</label>
+                    <input class="switch" type="checkbox" id="catalog.anikoto" />
+                </div>
+                <!-- Catalog anikoto -->
+                <select id="anikoto-catalog" name="anikotoCatalog[]" multiple placeholder="Select a catalog"
+                    autocomplete="off">
+                    <option value="anikoto.series.Latest">Latest series</option>
+                    <option value="anikoto.movie.Latest">Latest movie</option>
+                    <option value="anikoto.series.Popular">Popular series</option>
+                    <option value="anikoto.movie.Popular">Popular movie</option>
+                    <option value="anikoto.series.Top">Top Rated series</option>
+                    <option value="anikoto.movie.Top">Top Rated movie</option>
+                </select>
                 <!-- Catalog mkvdrama -->
                 <!-- <div class="config-item">
                     <label for="catalog.mkvdrama">mkvdrama | Multiple languages </label>
@@ -171,6 +185,10 @@
                 <div class="config-item">
                     <label for="stream.kissbae">kissbae | English subs</label>
                     <input class="switch" type="checkbox" id="stream.kissbae" />
+                </div>
+                <div class="config-item">
+                    <label for="stream.anikoto">anikoto | Anime (Sub &amp; Dub)</label>
+                    <input class="switch" type="checkbox" id="stream.anikoto" />
                 </div>
                 <div class="config-item">
                     <label for="stream.mkvdrama">mkvdrama | Multiple languages</label>

@@ -1,3 +1,4 @@
+import { createCipheriv } from "node:crypto";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   cloneDefaultConfig,
@@ -75,6 +76,26 @@ const TMDB_SQUID_GAME = {
     backdrops: [{ iso_639_1: "en", file_path: "/squid-backdrop.jpg" }],
   },
 };
+
+const ANIKOTO_HASH_A = "71a3cb155f8dc89bf3d0365288219936";
+const ANIKOTO_HASH_B = "86fef3660e9f19a15eb6948b7dad8499";
+const ANIKOTO_MASTER_URL = `https://fetch1.nexabloom.top/anime/${ANIKOTO_HASH_A}/${ANIKOTO_HASH_B}/master.m3u8`;
+const ANIKOTO_VARIANT_URL = `https://fetch1.nexabloom.top/anime/${ANIKOTO_HASH_A}/${ANIKOTO_HASH_B}/index-f1-v1-a1.m3u8`;
+const ANIKOTO_SUB_URL = `https://ow13u.mysubsplay.com/anime/${ANIKOTO_HASH_A}/${ANIKOTO_HASH_B}/subtitles/eng-2.vtt`;
+const ANIKOTO_VTT = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nBelieve it!\n";
+
+function encryptMockMegaPlay(plaintext: string): string {
+  const key = Buffer.alloc(32);
+  key.write("i?LMTAx0Q6,:}50U");
+  const iv = Buffer.from("W0;27ToaUpl_P%'c");
+  const cipher = createCipheriv("aes-256-cbc", key, iv);
+  return Buffer.concat([
+    cipher.update(plaintext, "utf8"),
+    cipher.final(),
+  ]).toString("base64url");
+}
+
+let fetchSpy: ReturnType<typeof vi.spyOn> | null = null;
 
 function setupUpstreamFixtures() {
   mockAxiosHead.mockResolvedValue(true);
@@ -549,6 +570,92 @@ function setupUpstreamFixtures() {
       };
     }
 
+    // ── Anikoto ──
+    if (
+      url.includes("anikototv.bz/filter") ||
+      url.includes("anikototv.bz/search")
+    ) {
+      const cardTitle = url.includes("Squid") ? "Squid Game" : "Naruto";
+      const cardSlug = url.includes("Squid")
+        ? "squid-game-anime"
+        : "naruto-eybxz";
+      return `
+        <div class="ani items">
+          <div class="item">
+            <div class="inner">
+              <div class="ani poster">
+                <a href="https://anikototv.bz/watch/${cardSlug}/ep-1">
+                  <img src="https://cdn.anipixcdn.co/thumbnail/naruto.jpg" alt="${cardTitle}">
+                  <div class="meta"><div class="inner"><div class="right">TV</div></div></div>
+                </a>
+              </div>
+              <div class="info">
+                <div class="b1">
+                  <a class="name d-title" href="https://anikototv.bz/watch/${cardSlug}/ep-1" data-jp="${cardTitle}">${cardTitle}</a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    if (url.includes("anikototv.bz/watch/")) {
+      const isSquid = url.includes("squid-game-anime");
+      return `
+        <html>
+          <head><meta property="og:image" content="https://cdn.anipixcdn.co/thumbnail/naruto.jpg"></head>
+          <body>
+            <div data-anime-id="958"></div>
+            <h1 class="title" data-jp="${isSquid ? "Squid Game" : "Naruto"}">${isSquid ? "Squid Game" : "Naruto"}</h1>
+            <div class="bmeta"><div class="meta">
+              <div>Type: TV</div>
+              <div>Premiered: FALL 2002</div>
+              <div>Aired: Oct 3, 2002 to Feb 8, 2007</div>
+              <div>Episodes: 220</div>
+              <div>Genres: Action, Adventure</div>
+            </div></div>
+            <div class="synopsis"><div class="shorting"><div class="content">A young ninja.</div></div></div>
+          </body>
+        </html>
+      `;
+    }
+    if (url.includes("anikototv.bz/ajax/episode/list/958")) {
+      return {
+        result: `<a href="#" data-num="1" data-ids="ep1-ids" data-sub="1" data-dub="1" data-timestamp="1729197616" data-mal="20">1</a>`,
+      };
+    }
+    if (url.includes("anikototv.bz/ajax/server/list")) {
+      return {
+        result: `
+          <div class="servers">
+            <div class="type" data-type="sub">
+              <ul><li data-sv-id="e54" data-link-id="sub-link-1">Vidstream-2</li></ul>
+            </div>
+            <div class="type" data-type="dub">
+              <ul><li data-sv-id="e54" data-link-id="dub-link-1">Vidstream-2</li></ul>
+            </div>
+          </div>
+        `,
+      };
+    }
+    if (url.includes("anikototv.bz/ajax/server?get=sub-link-1")) {
+      return {
+        status: 200,
+        result: {
+          url: "https://megaplay.buzz/stream/s-2/12352/sub",
+          skip_data: { intro: [0, 0], outro: [1280, 1369] },
+        },
+      };
+    }
+    if (url.includes("anikototv.bz/ajax/server?get=dub-link-1")) {
+      return {
+        status: 200,
+        result: {
+          url: "https://megaplay.buzz/stream/s-2/12352/dub",
+        },
+      };
+    }
+
     // ── MKVDrama ──
     if (
       url.includes("mkvdrama.net/titles") ||
@@ -567,6 +674,64 @@ function setupUpstreamFixtures() {
 
     return null;
   });
+
+  fetchSpy = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async (input: Parameters<typeof fetch>[0]) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("megaplay.buzz/stream/s-2/12352/")) {
+        return new Response(
+          `<html><div id="megaplay-player" data-id="104103"></div><script src="https://megaplay.buzz/lib/newclient.min.js"></script></html>`,
+          { status: 200 },
+        );
+      }
+      if (url.includes("megaplay.buzz/lib/newclient.min.js")) {
+        return new Response(`const r = "stream/getSources";`, { status: 200 });
+      }
+      if (url.includes("megaplay.buzz/lib/check_domain.json")) {
+        return new Response(
+          JSON.stringify({
+            fallback: "wlzr8.lootbeforehomework.site",
+            failed: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("megaplay.buzz/stream/getSources")) {
+        return new Response(
+          JSON.stringify({
+            tracks: [
+              {
+                file: ANIKOTO_SUB_URL,
+                label: "English",
+                kind: "captions",
+                default: true,
+              },
+            ],
+            enc: encryptMockMegaPlay(
+              JSON.stringify({ file: ANIKOTO_MASTER_URL }),
+            ),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url === ANIKOTO_MASTER_URL) {
+        return new Response(
+          `#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=864463,RESOLUTION=1056x800\nindex-f1-v1-a1.m3u8\n`,
+          { status: 200 },
+        );
+      }
+      if (url === ANIKOTO_VARIANT_URL) {
+        return new Response(
+          `#EXTM3U\n#EXTINF:3.921,\nhttps://nekotube.cc/seg-1.webp\n`,
+          { status: 200 },
+        );
+      }
+      if (url === ANIKOTO_SUB_URL) {
+        return new Response(ANIKOTO_VTT, { status: 200 });
+      }
+      return new Response("Not found", { status: 404 });
+    });
 }
 
 let ipCounter = 1;
@@ -591,6 +756,7 @@ describe("Stremio Addon E2E — All Providers", () => {
   });
 
   afterAll(() => {
+    fetchSpy?.mockRestore();
     stopCronJob();
   });
 
@@ -935,6 +1101,76 @@ describe("Stremio Addon E2E — All Providers", () => {
       expect(subs.body.subtitles[0].url).toBe(
         "https://api.thesubtitledb.org/get/777?format=vtt",
       );
+    });
+  });
+
+  describe("Provider: Anikoto", () => {
+    it("runs catalog, search, meta, stream, subtitles, subtitle proxy, and IMDb resolution", async () => {
+      const enc = makeEncodedConfig({
+        catalog: [Provider.ANIKOTO],
+        stream: [Provider.ANIKOTO],
+        meta: true,
+        info: false,
+      });
+
+      const cat = await stremioJson(
+        `/${enc}/catalog/series/anikoto.series.Latest.json`,
+      );
+      expect(cat.status).toBe(200);
+      expect(cat.body.metas).toHaveLength(1);
+      expect(cat.body.metas[0].id).toBe("anikoto:naruto-eybxz");
+
+      const search = await stremioJson(
+        `/${enc}/catalog/series/anikoto.series.Search/search=Naruto.json`,
+      );
+      expect(search.status).toBe(200);
+      expect(search.body.metas).toHaveLength(1);
+
+      const meta = await stremioJson(
+        `/${enc}/meta/series/anikoto:naruto-eybxz.json`,
+      );
+      expect(meta.status).toBe(200);
+      expect(meta.body.meta.name).toBe("Naruto");
+      expect(meta.body.meta.videos).toHaveLength(1);
+
+      const stream = await stremioJson(
+        `/${enc}/stream/series/anikoto:naruto-eybxz:1:1.json`,
+      );
+      expect(stream.status).toBe(200);
+      expect(stream.body.streams).toHaveLength(1);
+      expect(stream.body.streams[0].url).toBe(ANIKOTO_VARIANT_URL);
+      expect(
+        stream.body.streams[0].behaviorHints?.proxyHeaders?.request?.Referer,
+      ).toBe("https://megaplay.buzz/");
+
+      const subs = await stremioJson(
+        `/${enc}/subtitles/series/anikoto:naruto-eybxz:1:1.json`,
+      );
+      expect(subs.status).toBe(200);
+      expect(subs.body.subtitles).toHaveLength(1);
+      expect(subs.body.subtitles[0].lang).toBe("eng");
+
+      const subUrl = new URL(subs.body.subtitles[0].url);
+      const subProxyRes = await stremio.request(
+        `${subUrl.pathname}${subUrl.search}`,
+        undefined,
+        { remoteIp: "10.99.5.1" },
+      );
+      expect(subProxyRes.status).toBe(200);
+      expect(await subProxyRes.text()).toContain("WEBVTT");
+
+      const badProxyRes = await stremio.request(
+        "/anikoto/subtitle?token=tampered.token",
+        undefined,
+        { remoteIp: "10.99.5.2" },
+      );
+      expect(badProxyRes.status).toBe(400);
+
+      const fromImdb = await stremioJson(
+        `/${enc}/stream/series/tt10919420:1:1.json`,
+      );
+      expect(fromImdb.status).toBe(200);
+      expect(fromImdb.body.streams[0].url).toBe(ANIKOTO_VARIANT_URL);
     });
   });
 

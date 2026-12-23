@@ -41,6 +41,7 @@ type ProviderIdKey =
   | "onetouchtvId"
   | "asiantvId"
   | "kissbaeId"
+  | "anikotoId"
   | "mkvdramaId";
 
 const PROVIDER_ID_MAPPINGS: ReadonlyArray<{
@@ -56,6 +57,7 @@ const PROVIDER_ID_MAPPINGS: ReadonlyArray<{
   },
   { provider: Provider.ASIANTV, prefix: Prefix.ASIANTV, key: "asiantvId" },
   { provider: Provider.KISSBAE, prefix: Prefix.KISSBAE, key: "kissbaeId" },
+  { provider: Provider.ANIKOTO, prefix: Prefix.ANIKOTO, key: "anikotoId" },
   { provider: Provider.MKVDRAMA, prefix: Prefix.MKVDRAMA, key: "mkvdramaId" },
 ];
 

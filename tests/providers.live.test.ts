@@ -244,6 +244,67 @@ describe("Live E2E — All Providers", () => {
   );
 
   it(
+    "Provider: anikoto (catalog -> search -> meta -> stream -> subtitles)",
+    async () => {
+      const enc = makeConfig({
+        catalog: [Provider.ANIKOTO],
+        stream: [Provider.ANIKOTO],
+        meta: true,
+        info: false,
+      });
+
+      const cat = await stremioGet(
+        `/${enc}/catalog/series/anikoto.series.Latest.json`,
+      );
+      expect(cat.status).toBe(200);
+      expect(cat.body.metas.length).toBeGreaterThan(0);
+
+      const search = await stremioGet(
+        `/${enc}/catalog/series/anikoto.series.Search/search=Naruto.json`,
+      );
+      expect(search.status).toBe(200);
+      expect(search.body.metas.length).toBeGreaterThan(0);
+
+      const firstId: string = search.body.metas[0].id;
+      expect(firstId).toMatch(/^anikoto:/);
+
+      const meta = await stremioGet(
+        `/${enc}/meta/series/${encodeURIComponent(firstId)}.json`,
+      );
+      expect(meta.status).toBe(200);
+      expect(meta.body.meta.name).not.toContain("Error getting meta");
+      expect(meta.body.meta.videos?.length).toBeGreaterThan(0);
+
+      const videoId: string = meta.body.meta.videos[0].id;
+      const stream = await stremioGet(
+        `/${enc}/stream/series/${encodeURIComponent(videoId)}.json`,
+      );
+      expect(stream.status).toBe(200);
+      expect(stream.body.streams.length).toBeGreaterThan(0);
+      assertHttpUrl(
+        stream.body.streams[0].url ?? stream.body.streams[0].externalUrl,
+      );
+
+      const subs = await stremioGet(
+        `/${enc}/subtitles/series/${encodeURIComponent(videoId)}.json`,
+      );
+      expect(subs.status).toBe(200);
+      expect(Array.isArray(subs.body.subtitles)).toBe(true);
+      if (subs.body.subtitles.length > 0) {
+        const subUrl = new URL(subs.body.subtitles[0].url);
+        const proxyRes = await stremio.request(
+          `${subUrl.pathname}${subUrl.search}`,
+          undefined,
+          { remoteIp: `10.88.0.${++ipSeq}` },
+        );
+        expect(proxyRes.status).toBe(200);
+        expect(await proxyRes.text()).toContain("WEBVTT");
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  it(
     "Provider: idrama (catalog -> meta -> stream)",
     async () => {
       const enc = makeConfig({

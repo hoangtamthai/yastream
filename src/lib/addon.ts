@@ -15,6 +15,7 @@ import { upsertProviderContent } from "../db/queries.js";
 import { ProviderContentInsert } from "../db/schema/provider_content.js";
 import { initJobs } from "../service/job/job.js";
 import ProviderService from "../service/provider/provider-service.js";
+import { AnikotoScraper } from "../source/anikoto.js";
 import { AsiantvScraper } from "../source/asiantv.js";
 import { IDramaScraper } from "../source/idrama.js";
 import { KissbaeScraper } from "../source/kissbae.js";
@@ -40,6 +41,7 @@ const kkphim = new KkphimScraper(Provider.KKPHIM);
 const onetouchtv = new OnetouchtvScrapper(Provider.ONETOUCHTV);
 const asiantv = new AsiantvScraper(Provider.ASIANTV);
 const kissbae = new KissbaeScraper(Provider.KISSBAE);
+const anikoto = new AnikotoScraper(Provider.ANIKOTO);
 const mkvdrama = new MkvdramaScraper(Provider.MKVDRAMA);
 
 export async function initAddonJobs() {
@@ -55,6 +57,7 @@ const providers: BaseProvider[] = [
   onetouchtv,
   asiantv,
   kissbae,
+  anikoto,
   idrama,
   kkphim,
   mkvdrama,
@@ -109,6 +112,7 @@ type ProviderKey =
   | "onetouchtvId"
   | "asiantvId"
   | "kissbaeId"
+  | "anikotoId"
   | "mkvdramaId";
 
 interface ProviderResolverSpec {
@@ -178,6 +182,20 @@ const PROVIDER_RESOLVERS: ProviderResolverSpec[] = [
         title: detail.title,
         year: parseSafeYear(detail.year),
         image: detail.poster || null,
+      };
+    },
+  },
+  {
+    prefix: Prefix.ANIKOTO,
+    provider: Provider.ANIKOTO,
+    idField: "anikotoId",
+    fetchDetail: async (id) => {
+      const watch = await anikoto.getWatch(id);
+      if (!watch) return null;
+      return {
+        title: watch.title,
+        year: parseSafeYear(watch.year),
+        image: watch.poster || null,
       };
     },
   },

@@ -18,6 +18,7 @@ export enum Provider {
   ONETOUCHTV = "onetouchtv",
   ASIANTV = "asiantv",
   KISSBAE = "kissbae",
+  ANIKOTO = "anikoto",
   MKVDRAMA = "mkvdrama",
   TMDB = "tmdb",
   TVDB = "tvdb",

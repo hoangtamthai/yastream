@@ -20,6 +20,10 @@ import {
   defaultConfig,
   UserConfig,
 } from "../../lib/manifest.js";
+import {
+  fetchAnikotoSubtitle,
+  verifyAnikotoSubtitleToken,
+} from "../../source/anikoto.js";
 import { getSetDecryptedSubtitle } from "../../source/kisskh-subtitle.js";
 import { TTL_SECS } from "../../utils/cache.js";
 import { getOrigin } from "../../utils/domain.js";
@@ -336,6 +340,28 @@ stremio.get("/subtitle/:url{.*}", async (c) => {
     );
     return c.text("Invalid subtitle URL", 400);
   }
+});
+
+// Serve Referer-protected Anikoto subtitles
+stremio.use("/anikoto/subtitle", subtitlesLimiter);
+stremio.get("/anikoto/subtitle", async (c) => {
+  const token = c.req.query("token");
+  if (!token) {
+    return c.text("Missing subtitle token", 400);
+  }
+  const targetUrl = verifyAnikotoSubtitleToken(token);
+  if (!targetUrl || !isSafePublicUrl(targetUrl)) {
+    return c.text("Invalid subtitle token", 400);
+  }
+  const subtitle = await fetchAnikotoSubtitle(targetUrl);
+  if (!subtitle) {
+    return c.text("Subtitle not found", 404);
+  }
+  return c.text(subtitle.body, 200, {
+    "Content-Type": subtitle.contentType,
+    "Access-Control-Allow-Origin": "*",
+    "Cache-Control": `max-age=${TTL_SECS.stream}, public`,
+  });
 });
 
 export default stremio;
