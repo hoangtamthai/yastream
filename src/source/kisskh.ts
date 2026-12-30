@@ -201,7 +201,7 @@ export class KissKHScraperr extends BaseProvider {
         const tmdbIdOverride = this.kisskhTmdb.get(kisskhId);
         const tmdbDetail = tmdbIdOverride
           ? await tmdb.getDetailTmdb(tmdbIdOverride, type)
-          : await tmdb.searchDetail(kissItem.title, type);
+          : await tmdb.searchCatalogDetail(kissItem.title, type);
         return ProviderService.buildCatalogPreview(
           {
             provider: this.name,
@@ -275,7 +275,9 @@ export class KissKHScraperr extends BaseProvider {
         const tmdbIdOverride = this.kisskhTmdb.get(kissItem.id);
         const tmdbDetail = tmdbIdOverride
           ? await tmdb.getDetailTmdb(tmdbIdOverride, type)
-          : await tmdb.searchDetail(kissItem.title, type);
+          : await tmdb.searchCatalogDetail(kissItem.title, type, {
+              country: countryName,
+            });
         return ProviderService.buildCatalogPreview(
           {
             provider: this.name,

@@ -4,7 +4,14 @@ import { axiosGet } from "../utils/axios.js";
 import { TMDB_HOST } from "../utils/constant.js";
 import { ENV } from "../utils/env.js";
 import { handleError, TmdbError } from "../utils/error.js";
+import { cache, TTL_MS } from "../utils/cache.js";
 import { extractTitle, safeParseYear } from "../utils/format.js";
+import {
+  isCandidateAllowed,
+  MIN_TITLE_SIMILARITY,
+  parseCatalogTitle,
+  titleSimilarity,
+} from "../utils/title-variants.js";
 import { matchTitle } from "../utils/fuse.js";
 import { sanitizeUrl } from "../utils/logger.js";
 import { getProxyUrl } from "../utils/proxy/proxy.js";
@@ -37,6 +44,8 @@ export interface TmdbTvResult {
   first_air_date: string;
   poster_path: string | null;
   backdrop_path?: string | null;
+  origin_country?: string[];
+  original_language?: string;
 }
 export interface TmdbTvImages {
   backdrops?: TmdbTvImage[];
@@ -76,6 +85,7 @@ export interface TmdbMovieResult {
   release_date: string;
   poster_path: string | null;
   backdrop_path?: string | null;
+  original_language?: string;
 }
 
 interface TmdbSearchResponse<T> {
@@ -191,6 +201,163 @@ class TMDBService extends BaseMeta {
       return await this.getDetailTmdb(matched.id, type);
     } catch (error) {
       handleError(error, this.logger, `Search ${type}`);
+      return null;
+    }
+  }
+
+  /**
+   * Catalog lookup: the regular search first, then a stricter-but-wider
+   * fallback only when it finds nothing, so existing matches never change.
+   */
+  async searchCatalogDetail(
+    rawTitle: string,
+    type: ContentType,
+    options: {
+      query?: string | undefined;
+      year?: number | undefined;
+      country?: string | undefined;
+    } = {},
+  ): Promise<ContentDetail | null> {
+    const detail = await this.searchDetail(
+      options.query ?? rawTitle,
+      type,
+      options.year,
+    );
+    if (detail) return detail;
+    return await this.searchDetailFallback(
+      rawTitle,
+      type,
+      options.country,
+      options.year,
+    );
+  }
+
+  /**
+   * Fallback for catalog titles the regular search misses: strips edition
+   * labels ("(Uncut Version)", "(BL)"...), season subtitles, bilingual
+   * " - " titles; allows +-1 year; checks original and alternative titles;
+   * filters by the catalog's country. Never switches movie <-> series.
+   */
+  async searchDetailFallback(
+    rawTitle: string,
+    type: ContentType,
+    country?: string | undefined,
+    year?: number | undefined,
+  ): Promise<ContentDetail | null> {
+    const cacheKey = `tmdb-fallback:${type}:${country ?? ""}:${year ?? ""}:${rawTitle}`;
+    const cached: { detail: ContentDetail | null } | null = cache.get(cacheKey);
+    if (cached) return cached.detail;
+    try {
+      const { detail, cacheable } = await this._searchDetailFallback(
+        rawTitle,
+        type,
+        country,
+        year,
+      );
+      if (cacheable) {
+        cache.set(cacheKey, { detail }, TTL_MS.content);
+      }
+      return detail;
+    } catch (error) {
+      handleError(error, this.logger, `Fallback search ${rawTitle}`);
+      return null; // do not cache errors
+    }
+  }
+
+  private async _searchDetailFallback(
+    rawTitle: string,
+    type: ContentType,
+    country?: string | undefined,
+    fallbackYear?: number | undefined,
+  ): Promise<{ detail: ContentDetail | null; cacheable: boolean }> {
+    const kind = type === "series" ? "tv" : "movie";
+    const parsed = parseCatalogTitle(rawTitle, type);
+    const parsedForFilter = {
+      year: parsed.year ?? fallbackYear,
+      season: parsed.season,
+    };
+    let hadAltTitleError = false;
+    for (const variant of parsed.variants) {
+      const response = await this._getRequest<{
+        results?: (Partial<TmdbTvResult & TmdbMovieResult> & { id: number })[];
+      }>(`/search/${kind}`, { query: variant.title, include_adult: "true" });
+      const allowed = (response.results ?? []).slice(0, 8).filter((result) => {
+        const date = result.first_air_date || result.release_date || "";
+        const yearMatch = /^(\d{4})/.exec(date);
+        const candidateYear = yearMatch?.[1]
+          ? parseInt(yearMatch[1], 10)
+          : undefined;
+        return isCandidateAllowed(
+          {
+            year: candidateYear,
+            originCountry: result.origin_country,
+            originalLanguage: result.original_language,
+          },
+          parsedForFilter,
+          variant,
+          kind,
+          country,
+        );
+      });
+
+      let best: { id: number; score: number } | null = null;
+      for (const result of allowed) {
+        const names = [
+          result.name,
+          result.title,
+          result.original_name,
+          result.original_title,
+        ].filter((name): name is string => !!name);
+        const score = Math.max(
+          0,
+          ...names.map((name) => titleSimilarity(variant.title, name)),
+        );
+        if (score >= MIN_TITLE_SIMILARITY && (!best || score > best.score)) {
+          best = { id: result.id, score };
+        }
+      }
+      // Weak variants (subtitle dropped) must match the main title.
+      if (!best && !variant.weak) {
+        for (const result of allowed.slice(0, 5)) {
+          const altTitles = await this.getAlternativeTitles(kind, result.id);
+          if (altTitles === null) {
+            hadAltTitleError = true;
+            continue;
+          }
+          const score = Math.max(
+            0,
+            ...altTitles.map((alt) => titleSimilarity(variant.title, alt)),
+          );
+          if (score >= MIN_TITLE_SIMILARITY) {
+            best = { id: result.id, score };
+            break;
+          }
+        }
+      }
+      if (best) {
+        this.logger.log(
+          `Fallback found | ${rawTitle} -> ${kind} ${best.id} (${variant.title}, ${best.score})`,
+        );
+        const detail = await this.getDetailTmdb(best.id.toString(), type);
+        return { detail, cacheable: detail !== null };
+      }
+    }
+    return { detail: null, cacheable: !hadAltTitleError };
+  }
+
+  private async getAlternativeTitles(
+    kind: "tv" | "movie",
+    id: number,
+  ): Promise<string[] | null> {
+    try {
+      const data = await this._getRequest<{
+        results?: { title: string }[];
+        titles?: { title: string }[];
+      }>(`/${kind}/${id}/alternative_titles`);
+      return (data.results ?? data.titles ?? [])
+        .map((alt) => alt.title)
+        .filter(Boolean);
+    } catch {
       return null;
     }
   }

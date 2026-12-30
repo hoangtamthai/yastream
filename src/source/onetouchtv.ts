@@ -189,7 +189,10 @@ export class OnetouchtvScrapper extends BaseProvider {
         const { title, year } = extractTitle(item.title);
         const tmdbDetail = tmdbIdOverride
           ? await tmdb.getDetailTmdb(tmdbIdOverride, type)
-          : await tmdb.searchDetail(title, type, year);
+          : await tmdb.searchCatalogDetail(item.title, type, {
+              query: title,
+              year,
+            });
         return ProviderService.buildCatalogPreview(
           {
             provider: this.name,
@@ -248,7 +251,11 @@ export class OnetouchtvScrapper extends BaseProvider {
         const { title, year } = extractTitle(item.title);
         const tmdbDetail = tmdbIdOverride
           ? await tmdb.getDetailTmdb(tmdbIdOverride, type)
-          : await tmdb.searchDetail(title, type, year);
+          : await tmdb.searchCatalogDetail(item.title, type, {
+              query: title,
+              year,
+              country: name,
+            });
         return ProviderService.buildCatalogPreview(
           {
             provider: this.name,
