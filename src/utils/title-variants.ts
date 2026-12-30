@@ -68,7 +68,7 @@ export function parseCatalogTitle(
     previous = title;
     const yearMatch = year === undefined ? title.match(YEAR_RE) : null;
     if (yearMatch) {
-      year = parseInt(yearMatch[1]!);
+      year = parseInt(yearMatch[1]!, 10);
       bareYear = !yearMatch[0].includes("(");
       title = title.slice(0, yearMatch.index).trim();
     }
@@ -83,13 +83,13 @@ export function parseCatalogTitle(
 
   const seasonMatch = title.match(SEASON_RE);
   if (seasonMatch) {
-    season = parseInt(seasonMatch[1]!);
+    season = parseInt(seasonMatch[1]!, 10);
     title = title.slice(0, seasonMatch.index).replace(/[\s:-]+$/, "").trim();
   } else if (type === "series") {
     // Only series: for movies a trailing number is a sequel ("Hibla 2").
     const numberMatch = title.match(TRAILING_NUMBER_RE);
     if (numberMatch) {
-      season = parseInt(numberMatch[1]!);
+      season = parseInt(numberMatch[1]!, 10);
       title = title.slice(0, numberMatch.index).trim();
     }
   }

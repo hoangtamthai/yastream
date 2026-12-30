@@ -72,6 +72,7 @@ export default defineConfig({
     env: {
       ...process.env,
       TMDB_API_KEY: process.env.TMDB_API_KEY || "test-tmdb-key",
+      TVDB_API_KEY: process.env.TVDB_API_KEY || "test-tvdb-key",
       DATABASE_ENABLED: "false",
       WARM_CACHE: "false",
       UMAMI_ENABLED: "false",
