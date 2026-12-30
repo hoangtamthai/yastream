@@ -1,28 +1,34 @@
-import { describe, expect, it } from "vitest";
-import { getOuoFinalUrl } from "./ouo.js";
 import * as fs from "fs";
-import { getDlcFromFilecryptId, getUrlsFromFilecrypt } from "./filecrypt.js";
-import { getEpisodeHosters } from "./filecrypt.js";
+import { describe, expect, it } from "vitest";
+import {
+  getDlcFromFilecryptId,
+  getEpisodeHosters,
+  getUrlsFromFilecrypt,
+} from "./filecrypt.js";
+
+const runLive = process.env["RUN_LIVE_SCRAPER_TESTS"] === "1";
 
 describe("Filecrypt", () => {
-  it("get urls from filecrypt", async () => {
-    // const url = "https://www.filecrypt.cc/Container/ECD932257A.html";
-    // const url = "https://www.filecrypt.cc/Container/4F5BF66C00.html";
-    // const url = "https://filecrypt.cc/Container/39991D10D3.html";
-    // const url = "https://www.filecrypt.cc/Container/5888BE751E.html";
-    const url = "https://www.filecrypt.cc/Container/B0269C7BFA.html";
-    const episodes = await getUrlsFromFilecrypt(url);
-    console.log("episodes", JSON.stringify(episodes, null, 2));
-    expect(episodes).not.toBeNull();
-  }, 30000);
-  it("get dlc from filecrypt", async () => {
-    const response = await getDlcFromFilecryptId("023899F466");
-    console.log("response", response);
-  }, 30000);
-  it("get episode hosts", () => {
+  it("parses episode hosters from saved HTML fixture", () => {
     const html = fs.readFileSync("./src/source/web/filecrypt.html", "utf8");
     const episodes = getEpisodeHosters(html);
-    console.log("episodes", JSON.stringify(episodes, null, 2));
-    return episodes;
+    expect(episodes.length).toBeGreaterThan(0);
+    for (const ep of episodes) {
+      expect(ep.ep).toBeGreaterThan(0);
+      expect(ep.data.length).toBeGreaterThan(0);
+    }
+  });
+
+  describe.runIf(runLive)("live Filecrypt", () => {
+    it("fetches urls from filecrypt container", async () => {
+      const url = "https://www.filecrypt.cc/Container/B0269C7BFA.html";
+      const episodes = await getUrlsFromFilecrypt(url);
+      expect(episodes).not.toBeNull();
+    }, 30000);
+
+    it("fetches dlc payload from filecrypt id", async () => {
+      const response = await getDlcFromFilecryptId("023899F466");
+      expect(response).toBeTruthy();
+    }, 30000);
   });
 });

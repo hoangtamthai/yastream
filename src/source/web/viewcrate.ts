@@ -1,104 +1,134 @@
 import * as cheerio from "cheerio";
-import * as crypto from "crypto";
+import crypto from "node:crypto";
 import { axiosGet, axiosPost } from "../../utils/axios.js";
 import { getFlareSolverr } from "../../utils/browser/flaresolverr.js";
-import { VIEWCRATE_ORIGIN } from "../../utils/constant.js";
+import { VIEWCRATE_HOST, VIEWCRATE_ORIGIN } from "../../utils/constant.js";
 import { ViewcrateError } from "../../utils/error.js";
+import { parseSizeToGb } from "../../utils/format.js";
 import { Logger } from "../../utils/logger.js";
-import { EpisodeHoster, getHosterFromUrl, Hoster } from "../hoster/hoster.js";
+import { isSafePublicUrl, matchesHost } from "../../utils/url-validation.js";
+import {
+  EpisodeHoster,
+  getHosterFromLabel,
+  Hoster,
+} from "../hoster/hoster.js";
 import { getUrlsFromDecryptit } from "./decryptit.js";
 
 interface ViewcrateCnl {
   crypted: string;
   jk: string;
 }
+
 const logger = new Logger("VIEWCRATE");
+const SAFE_TOKEN_REGEX = /^[a-zA-Z0-9_-]+$/;
 
 /** Sometimes miss links */
 export async function getUrlsFromViewcrate(url: string) {
-  const publicId = new URL(url).pathname.split("/").pop();
-  const viewcrateCryptUrl = `${VIEWCRATE_ORIGIN}/api/cnl_encrypt/${publicId}`;
+  let publicId: string | undefined;
+  try {
+    publicId = new URL(url).pathname.replace(/\/+$/, "").split("/").pop();
+  } catch {
+    publicId = undefined;
+  }
+  if (!publicId || !SAFE_TOKEN_REGEX.test(publicId)) {
+    throw new ViewcrateError("No public id");
+  }
+  const viewcrateCryptUrl = `${VIEWCRATE_ORIGIN}/api/cnl_encrypt/${encodeURIComponent(publicId)}`;
   const cnlHtml = await axiosPost<ViewcrateCnl>(viewcrateCryptUrl);
   if (!cnlHtml) throw new ViewcrateError("No cnl html");
-  const urls = getUrlsFromCnl(cnlHtml);
-  return urls;
+  return await getUrlsFromCnl(cnlHtml);
 }
 
 /** Has all links */
-export async function getUrlsFromViewcrateDlc(url: string, password?: string) {
+export async function getUrlsFromViewcrateDlc(url: string) {
   logger.log(`GET viewcrate dlc | ${url}`);
-  // need to load js to have episodes
-  // const html = await axiosGet<string>(url);
   const response = await getFlareSolverr(url, "viewcrate", 2);
   const html = response?.solution?.response;
   if (!html) throw new ViewcrateError("No html");
   if (html.toLowerCase().includes("protected content")) {
     throw new ViewcrateError("Protected content");
   }
-  const link = await getDlcUrl(html);
+
+  const $ = cheerio.load(html);
+  const episodes = extractEpisodeHosters($);
+  if (episodes.length === 0) throw new ViewcrateError("No available episodes");
+
+  const link = await extractDlcUrl($);
   if (!link) throw new ViewcrateError("No dlc link");
   const dlcUrl = new URL(link, VIEWCRATE_ORIGIN).toString();
+  if (!isSafePublicUrl(dlcUrl) || !matchesHost(dlcUrl, VIEWCRATE_HOST)) {
+    throw new ViewcrateError("Unsafe DLC link");
+  }
   const dlc = await axiosGet<string>(dlcUrl);
   if (!dlc) throw new ViewcrateError("No dlc content");
+
   const urls = await getUrlsFromDecryptit(dlc);
-  const episodes = getEpisodeHosters(html);
   return { urls, episodes };
 }
 
-export async function getDlcUrl(html: string): Promise<string | undefined> {
-  const $ = cheerio.load(html);
-  const attr = $("main > div").eq(2).attr("data-resolve-url");
+function findEpisodeContainer($: cheerio.CheerioAPI) {
+  const byAttr = $("main div[data-resolve-url]").first();
+  if (byAttr.length > 0) return byAttr;
+  return $("main > div").eq(2);
+}
+
+async function extractDlcUrl($: cheerio.CheerioAPI): Promise<string | undefined> {
+  const attr = findEpisodeContainer($).attr("data-resolve-url");
   if (!attr) throw new ViewcrateError("No DLC link");
-  const link = `/api/dlc_url/${attr.replace("/c/", "").split("/")[0]}`;
-  if (!link) throw new ViewcrateError("No DLC link");
-  const dlcUrl = new URL(link, VIEWCRATE_ORIGIN).toString();
+
+  let pathname: string;
+  try {
+    pathname = new URL(attr, VIEWCRATE_ORIGIN).pathname;
+  } catch {
+    throw new ViewcrateError("Invalid DLC resolve URL");
+  }
+  const token = pathname.replace(/^\/c\//, "").split("/")[0];
+  if (!token || !SAFE_TOKEN_REGEX.test(token)) {
+    throw new ViewcrateError("No DLC link");
+  }
+  const dlcUrl = new URL(
+    `/api/dlc_url/${encodeURIComponent(token)}`,
+    VIEWCRATE_ORIGIN,
+  ).toString();
   const finalDlcUrl = await axiosGet<{ url: string }>(dlcUrl);
   return finalDlcUrl?.url;
 }
 
-function getProtectedContent(html: string) {
-  const $ = cheerio.load(html);
-  const csrfToken = $("input[name='csrf_token']").val();
-  if (!csrfToken) throw new ViewcrateError("Protected Content No csrf");
-  const action = $("form").attr("action");
-  if (!action) throw new ViewcrateError("Protected Content No action");
-  const postUrl = new URL(action, VIEWCRATE_ORIGIN).toString();
-  return { csrfToken, postUrl };
+export async function getDlcUrl(html: string): Promise<string | undefined> {
+  return extractDlcUrl(cheerio.load(html));
+}
+
+function extractEpisodeHosters($: cheerio.CheerioAPI): EpisodeHoster[] {
+  const episodes: EpisodeHoster[] = [];
+  findEpisodeContainer($)
+    .children()
+    .each((_, episode) => {
+      const $episode = $(episode);
+      const episodeTitle = $episode.find("h2").text();
+      const epMatch = episodeTitle.match(
+        /(?:S\d+E|Ep(?:isode)?\.?\s*|\bE)(\d+)/i,
+      );
+      const ep = epMatch?.[1] ? parseInt(epMatch[1], 10) : NaN;
+      if (Number.isNaN(ep)) return;
+
+      const data: { hoster: Hoster; size: string }[] = [];
+      $episode.find(`div[class^="y_"]`).each((_, hosterEl) => {
+        const $hoster = $(hosterEl);
+        const size = parseSizeToGb($hoster.find("span").last().text());
+        for (const [key, value] of Object.entries($hoster.attr() || {})) {
+          if (key.startsWith("data-") && value) {
+            const hoster = getHosterFromLabel(value);
+            if (hoster) data.push({ size, hoster });
+          }
+        }
+      });
+      episodes.push({ ep, data });
+    });
+  return episodes;
 }
 
 export function getEpisodeHosters(html: string): EpisodeHoster[] {
-  const $ = cheerio.load(html);
-  const $episodes = $("main > div").eq(2).children();
-  const episodes: EpisodeHoster[] = [];
-  $episodes.each((_, episode) => {
-    const $episode = $(episode);
-    const episodeTitle = $episode.find("h2").text();
-    const episodeHosters = $episode.find(`div[class^="y_"]`);
-    const data: { hoster: Hoster; size: string }[] = [];
-    episodeHosters.each((_, hoster) => {
-      const $hoster = $(hoster);
-      const sizeText = $hoster.find("span").last().text();
-      let size = "";
-      if (sizeText.includes("GB")) {
-        size = sizeText.replace(/GB/, "").trim();
-      } else if (sizeText.includes("MB")) {
-        size = (parseFloat(sizeText.replace(/MB/, "").trim()) / 1024).toFixed(
-          2,
-        );
-      }
-      for (const [key, value] of Object.entries($hoster.attr() || {})) {
-        if (key.startsWith("data-") && value) {
-          const hoster = getHosterFromUrl(value);
-          if (hoster) data.push({ size, hoster });
-        }
-      }
-    });
-    episodes.push({
-      ep: parseInt(episodeTitle.replace(/.*E/, "")),
-      data: data,
-    });
-  });
-  return episodes;
+  return extractEpisodeHosters(cheerio.load(html));
 }
 
 export function parseJkAndCryptedFromHtml(html: string): {
@@ -106,37 +136,32 @@ export function parseJkAndCryptedFromHtml(html: string): {
   jk: string;
 } {
   const cryptedMatch = html.match(/"crypted":"([^"]+)"/);
-  const parsedJk = parseJk(html);
   return {
     crypted: cryptedMatch?.[1] ?? "",
-    jk: parsedJk,
+    jk: parseJk(html),
   };
 }
 
 function parseJk(jk: string) {
-  const jkMatch = jk.match(/return\s+['"]([^'"]+)['"]/);
-  if (!jkMatch) return "";
-  return jkMatch?.[1] ?? "";
+  return jk.match(/return\s+['"]([^'"]+)['"]/)?.[1] ?? "";
 }
 
 async function getUrlsFromCnl(viewcrateCnl: ViewcrateCnl) {
-  const { crypted, jk } = viewcrateCnl;
-  const parsedJk = parseJk(jk);
-  const urls = await decryptCnl(parsedJk, crypted);
-  return urls;
+  const parsedJk = parseJk(viewcrateCnl.jk);
+  return decryptCnl(parsedJk, viewcrateCnl.crypted);
 }
 
-// async function getUrlsFromCnlHtml(html: string) {
-//   const { crypted, jk } = parseJkAndCryptedFromHtml(html);
-//   const urls = await decryptCnl(jk, crypted);
-//   return urls;
-// }
-
-async function decryptCnl(jk: string, crypted: string) {
+function decryptCnl(jk: string, crypted: string) {
   const key = Buffer.from(jk, "hex");
   const combined = Buffer.from(crypted, "base64");
+  if (key.length !== 16 || combined.length <= 16) {
+    throw new ViewcrateError("Invalid CNL payload");
+  }
   const iv = combined.subarray(0, 16);
   const encrypted = combined.subarray(16);
+  if (encrypted.length === 0 || encrypted.length % 16 !== 0) {
+    throw new ViewcrateError("Invalid CNL ciphertext alignment");
+  }
   const decipher = crypto.createDecipheriv("aes-128-cbc", key, iv);
   decipher.setAutoPadding(false);
   const decrypted = Buffer.concat([
@@ -144,8 +169,7 @@ async function decryptCnl(jk: string, crypted: string) {
     decipher.final(),
   ]);
   const text = decrypted.toString("utf8");
-  const urls = text.match(/https?:\/\/[^\s"'<>]+/g) || [];
-  return urls;
+  return text.match(/https?:\/\/[^\s"'<>\x00-\x1f\x7f]+/g) || [];
 }
 
 export function decodeViewcrateToken(raw: string) {

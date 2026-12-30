@@ -16,8 +16,16 @@ coverage/
 .gitattributes
 
 # Exclude development files
+.env
+.env.*
+!.env.example
 .env.local
 .env.*.local
+*.pem
+*.key
+src/db/key/
+drizzle/yastream-bak/
+dist/
 
 # Exclude IDE files
 .vscode/

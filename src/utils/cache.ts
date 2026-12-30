@@ -1,8 +1,5 @@
-import { setKvs } from "../db/queries.js";
-import { EKVInsert } from "../db/schema/kv.js";
 import { ENV } from "./env.js";
-import { handleError } from "./error.js";
-import { Logger } from "./logger.js";
+import { Logger, sanitizeUrl } from "./logger.js";
 
 type CacheValue = {
   value: any;
@@ -21,38 +18,86 @@ export const TTL_MS = {
   stream: TTL_SECS.stream * 1000,
 };
 
-
+const SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 const logger = new Logger("CACHE");
+
 class GlobalCache {
   private cache = new Map<string, CacheValue>();
   private MAX_BYTES = ENV.CACHE_SIZE_MB * 1024 * 1024;
   private currentByteSize = 0;
 
+  constructor() {
+    const timer = setInterval(() => {
+      this.sweepExpired();
+    }, SWEEP_INTERVAL_MS);
+    timer.unref?.();
+  }
+
+  private estimateEntryBytes(key: string, value: unknown): number | null {
+    const keyBytes = key.length * 2;
+    if (typeof value === "string") {
+      return keyBytes + value.length * 2;
+    }
+    if (typeof value === "number" || typeof value === "boolean") {
+      return keyBytes + 8;
+    }
+    try {
+      const serialized = JSON.stringify(value);
+      if (serialized === undefined) return null;
+      return keyBytes + serialized.length * 2;
+    } catch {
+      return null;
+    }
+  }
+
+  sweepExpired(now = Date.now()): number {
+    let swept = 0;
+    for (const [key, entry] of this.cache) {
+      if (now > entry.expiresAt) {
+        this.currentByteSize -= entry.size;
+        this.cache.delete(key);
+        swept++;
+      }
+    }
+    return swept;
+  }
+
   /**
    * @param key Unique identifier (e.g., episode ID)
-   * @param value The decrypted subtitle string
-   * @param ttlMs Time to live in miliseconds (default 2 hour)
+   * @param value Cached value (non-null, non-undefined)
+   * @param ttlMs Time to live in milliseconds (default 2 hours)
    */
   set(key: string, value: any, ttlMs: number = 2 * 60 * 60 * 1000): void {
-    // 1. Calculate size of the new value (approx 2 bytes per char for UTF-16)
-    const newSize = JSON.stringify(value).length * 2;
+    if (value === undefined || value === null) return;
+    const newSize = this.estimateEntryBytes(key, value);
+    if (newSize === null) return;
 
-    // 2. Clear old entry if it exists
+    if (newSize > this.MAX_BYTES) {
+      logger.warn(
+        `Skipping oversized cache entry (${newSize}B) | ${sanitizeUrl(key)}`,
+      );
+      return;
+    }
+
     this.delete(key);
 
-    // 3. EVICTION LOGIC: If adding this exceeds the limit, delete the oldest
+    const now = Date.now();
+    if (this.currentByteSize + newSize > this.MAX_BYTES) {
+      this.sweepExpired(now);
+    }
+
     while (
       this.currentByteSize + newSize > this.MAX_BYTES &&
       this.cache.size > 0
     ) {
-      const oldestKey = this.cache.keys().next().value || ""; // Maps iterate in insertion order
-      logger.log(`Memory Limit. Evicting oldest | ${oldestKey}`);
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      logger.debug(`Memory limit, evicting LRU | ${sanitizeUrl(oldestKey)}`);
       this.delete(oldestKey);
     }
-    const expiresAt = Date.now() + ttlMs;
 
-    // 4. Set the new item
-    logger.trace(`Set ${ttlMs}ms | ${key}`);
+    const expiresAt = now + ttlMs;
+    logger.trace(`Set ${ttlMs}ms | ${sanitizeUrl(key)}`);
     this.cache.set(key, { value, size: newSize, expiresAt });
     this.currentByteSize += newSize;
   }
@@ -63,15 +108,14 @@ class GlobalCache {
       return null;
     }
     if (Date.now() > entry.expiresAt) {
-      logger.log(`Expired | ${key}`);
+      logger.debug(`Expired | ${sanitizeUrl(key)}`);
       this.delete(key);
       return null;
     }
+    // Promote on access for O(1) LRU ordering
+    this.cache.delete(key);
+    this.cache.set(key, entry);
     return entry.value;
-  }
-
-  has(key: string): boolean {
-    return this.cache.has(key);
   }
 
   delete(key: string): void {
@@ -83,11 +127,6 @@ class GlobalCache {
   }
 
   getCacheStats() {
-    const entries = this.cache.entries();
-    Array.from(entries).map(([key, entry]) => ({
-      key,
-      value: entry.value,
-    }));
     return {
       itemCount: this.cache.size,
       memoryUsed: (this.currentByteSize / (1024 * 1024)).toFixed(2),
@@ -99,28 +138,6 @@ class GlobalCache {
   clearAll() {
     this.cache.clear();
     this.currentByteSize = 0;
-  }
-
-  persistDb() {
-    logger.log(`Persisting cache...`);
-    try {
-      const entries = this.cache.entries();
-      const kvCache: EKVInsert[] = entries
-        .map(([key, entry]) => ({
-          key: key as string,
-          createdAt: Date.now(),
-          value: JSON.stringify(entry.value),
-          size: entry.size as number,
-          expiresAt: entry.expiresAt as number,
-        }))
-        .toArray();
-      // Fire-and-forget; we don't block shutdown on DB writes
-      setKvs(kvCache).catch((e) => {
-        handleError(e, logger, `Failed to persist cache to DB`);
-      });
-    } catch (e) {
-      handleError(e, logger, `Failed to persist cache to DB`);
-    }
   }
 }
 

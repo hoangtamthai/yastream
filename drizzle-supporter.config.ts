@@ -1,14 +1,11 @@
-import type { Config } from "drizzle-kit";
-
-import * as dotenv from "dotenv";
-dotenv.config();
+import { defineConfig } from "drizzle-kit";
 
 const databaseUrl = process.env.DATABASE_SUPPORTER_URL || "";
-export default {
+export default defineConfig({
   schema: "./src/db/supporter/schema",
   out: "./drizzle/supporter",
   dialect: "postgresql",
   dbCredentials: {
     url: databaseUrl,
   },
-} satisfies Config;
+});

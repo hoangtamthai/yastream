@@ -1,28 +1,50 @@
 import { handleError } from "../../utils/error.js";
-import { Logger } from "../../utils/logger.js";
-import { db } from "../drizzle.js";
+import { primaryDb } from "../drizzle.js";
 import { EMkvdramaInsert, mkvdrama } from "../schema/mkvdrama.js";
+import {
+  buildExcludedSet,
+  chunkArray,
+  dbLogger,
+  dedupeByKey,
+} from "./helpers.js";
 
-const logger = new Logger("DB");
+const BATCH_SIZE = 500;
+
 export async function upsertMkvdrama(mkvdramas: EMkvdramaInsert[]) {
-  if (!db) return;
+  if (!primaryDb || mkvdramas.length === 0) return;
+  const valid = mkvdramas.filter((m) => Boolean(m.ouoId));
+  if (valid.length === 0) return;
+  const deduped = dedupeByKey(valid, (m) => m.ouoId);
+
   try {
-    await db.insert(mkvdrama).values(mkvdramas);
-    logger.debug(`Upserted mkvdrama ${mkvdramas[0]?.providerContentId}`);
+    for (const batch of chunkArray(deduped, BATCH_SIZE)) {
+      await primaryDb
+        .insert(mkvdrama)
+        .values(batch)
+        .onConflictDoUpdate({
+          target: mkvdrama.ouoId,
+          set: buildExcludedSet({
+            providerContentId: mkvdrama.providerContentId,
+            quality: mkvdrama.quality,
+            ttl: mkvdrama.ttl,
+          }),
+        });
+    }
+    dbLogger.debug(`Upserted mkvdrama ${deduped[0]?.providerContentId}`);
   } catch (e) {
-    handleError(e, logger, `Failed to upsert mkvdrama`);
+    handleError(e, dbLogger, `Failed to upsert mkvdrama`);
+    throw e;
   }
 }
 
-export function getMkvdrama(providerContentId: string) {
-  if (!db) return;
-  const row = db.query.mkvdrama.findMany({
+export async function getMkvdrama(providerContentId: string) {
+  if (!primaryDb || !providerContentId) return [];
+  return primaryDb.query.mkvdrama.findMany({
     where: {
-      providerContentId: providerContentId,
+      providerContentId,
     },
     with: {
       ouo: true,
     },
   });
-  return row;
 }

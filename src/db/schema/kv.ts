@@ -1,4 +1,5 @@
 import { bigint, index, integer, pgTable, text } from "drizzle-orm/pg-core";
+
 export const kv = pgTable(
   "kv",
   {
@@ -11,5 +12,4 @@ export const kv = pgTable(
   (table) => [index("idx_kv_expires_at").on(table.expiresAt)],
 );
 
-export type EKV = typeof kv.$inferSelect;
 export type EKVInsert = typeof kv.$inferInsert;

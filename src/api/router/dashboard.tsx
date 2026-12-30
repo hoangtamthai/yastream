@@ -1,15 +1,19 @@
-import { Hono } from "hono";
-import { tailwind } from "hono-tailwind";
+import fs from "node:fs";
+import { Context, Hono } from "hono";
 import ProviderService from "../../service/provider/provider-service.js";
 import StreamService from "../../service/resource/stream-service.js";
 import SubtitleService from "../../service/resource/subtitle-service.js";
 import { getKisskhMetrics, selectKisskhUrl } from "../../source/kisskh.js";
 import { cache } from "../../utils/cache.js";
+import { timingSafeEqualStrings } from "../../utils/crypto.js";
 import { ENV } from "../../utils/env.js";
+import { Logger } from "../../utils/logger.js";
+import { createResourceLimiter } from "../../utils/ratelimit/limiter.js";
 
 const dashboard = new Hono();
+const logger = new Logger("DASHBOARD");
 
-function StatCard({ title, value }: { title: string; value: any }) {
+function StatCard({ title, value }: { title: string; value: string }) {
   return (
     <div class="bg-secondary-background p-4 rounded-box flex-1 text-center min-w-35 border border-border-foreground hover:border-accent transition-colors duration-300">
       <div class="text-xs text-secondary-foreground uppercase tracking-wider">
@@ -26,7 +30,7 @@ function MetricBadge({
   type,
 }: {
   label: string;
-  value: any;
+  value: string;
   type: "success" | "fail" | "neutral";
 }) {
   const colors =
@@ -41,24 +45,6 @@ function MetricBadge({
     >
       <span class="text-xs uppercase">{label}</span>
       <span class="font-bold">{value}</span>
-    </div>
-  );
-}
-
-function ProgressBar({ value, max }: { value: number; max: number }) {
-  const percent = Math.min((value / max) * 100, 100);
-  const color =
-    percent > 80
-      ? "bg-red-500"
-      : percent > 60
-        ? "bg-yellow-500"
-        : "bg-green-500";
-  return (
-    <div class="w-full bg-secondary-background rounded-full h-2 overflow-hidden">
-      <div
-        class={`h-full ${color} transition-all duration-500`}
-        style={{ width: `${percent}%` }}
-      ></div>
     </div>
   );
 }
@@ -80,49 +66,96 @@ function SectionHeader({
   );
 }
 
-const tailwindPathIn = "./public/css/tailwind.css";
-const tailwindPathOut = "./public/css/tailwind-style.css";
+const tailwindCss = (() => {
+  try {
+    return fs.readFileSync("./public/css/tailwind-style.css", "utf-8");
+  } catch {
+    return "";
+  }
+})();
 const tailwindPath = "/dashboard/tailwind.css";
-dashboard.use(
-  "/tailwind.css",
-  tailwind({
-    in: tailwindPathIn,
-    out: process.env.NODE_ENV === "production" ? tailwindPathOut : "",
-    cacheControl:
-      process.env.NODE_ENV === "production"
-        ? "public, max-age=86400"
-        : "no-cache",
+const tailwindCacheControl =
+  process.env.NODE_ENV === "production"
+    ? "public, max-age=86400"
+    : "no-cache";
+
+dashboard.get("/tailwind.css", (c) =>
+  c.text(tailwindCss, 200, {
+    "Content-Type": "text/css; charset=utf-8",
+    "Cache-Control": tailwindCacheControl,
   }),
 );
-dashboard.get("/", async (c) => {
-  const DEBUG_KEY = ENV.DEBUG_KEY;
-  const userKey = c.req.query("key");
 
-  if (userKey !== DEBUG_KEY) {
+const dashboardLimiter = createResourceLimiter({
+  resource: "dashboard",
+  windowMinutes: 10,
+  limit: 60,
+  logger,
+  buildResponse: (c, remainingSeconds) =>
+    c.text("Too Many Requests", 429, {
+      "Retry-After": remainingSeconds.toString(),
+    }),
+});
+
+function getProvidedDebugKey(c: Context, bodyKey?: string): string {
+  const headerKey = c.req.header("x-debug-key");
+  if (headerKey) return headerKey;
+  const auth = c.req.header("authorization") || "";
+  if (auth.startsWith("Bearer ")) return auth.slice(7).trim();
+  return bodyKey || c.req.query("key") || "";
+}
+
+function isAuthorizedDashboardRequest(c: Context, bodyKey?: string): boolean {
+  const expected = ENV.DEBUG_KEY;
+  if (!expected) return false;
+  const provided = getProvidedDebugKey(c, bodyKey);
+  return timingSafeEqualStrings(provided, expected);
+}
+
+dashboard.use("/", dashboardLimiter);
+dashboard.use("/clear-cache", dashboardLimiter);
+
+dashboard.post("/clear-cache", async (c) => {
+  c.header("Cache-Control", "no-store");
+  let bodyKey: string | undefined;
+  try {
+    const body = await c.req.parseBody();
+    if (typeof body.key === "string") bodyKey = body.key;
+  } catch {
+    // Ignore unparseable body when auth key is supplied via header
+  }
+
+  if (!isAuthorizedDashboardRequest(c, bodyKey)) {
     return c.text("Unauthorized", 403);
   }
 
-  if (c.req.query("clear") !== undefined) {
-    cache.clearAll();
-    return c.text("Cache cleared successfully", 200);
+  cache.clearAll();
+  return c.text("Cache cleared successfully", 200);
+});
+
+dashboard.all("/clear-cache", (c) =>
+  c.text("Method Not Allowed", 405, { Allow: "POST" }),
+);
+
+dashboard.get("/", async (c) => {
+  c.header("Cache-Control", "no-store");
+  const queryKey = c.req.query("key") || "";
+
+  if (!isAuthorizedDashboardRequest(c)) {
+    return c.text("Unauthorized", 403);
   }
 
   const data = cache.getCacheStats();
-
-  const totalContent = await ProviderService.getTotalProviderContent();
-  const totalStreams = await StreamService.getTotalStreams();
-  const totalSubtitles = await SubtitleService.getTotalSubtitles();
+  const [totalContent, totalStreams, totalSubtitles] = await Promise.all([
+    ProviderService.getTotalProviderContent(),
+    StreamService.getTotalStreams(),
+    SubtitleService.getTotalSubtitles(),
+  ]);
 
   const metrics = getKisskhMetrics();
   const metricsEntries = Array.from(metrics.entries());
-  const totalSuccess = Array.from(metrics.values()).reduce(
-    (sum, m) => sum + m.success,
-    0,
-  );
-  const totalFail = Array.from(metrics.values()).reduce(
-    (sum, m) => sum + m.fail,
-    0,
-  );
+  const totalSuccess = metricsEntries.reduce((sum, [, m]) => sum + m.success, 0);
+  const totalFail = metricsEntries.reduce((sum, [, m]) => sum + m.fail, 0);
 
   return c.html(
     <html>
@@ -134,9 +167,6 @@ dashboard.get("/", async (c) => {
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
         <title>yastream dashboard</title>
         <style>{`
-          :root {
-            --rounded-[10px]: 10px;
-          }
           @keyframes fadeIn {
             from { opacity: 0; transform: translateY(10px); }
             to { opacity: 1; transform: translateY(0); }
@@ -280,13 +310,19 @@ dashboard.get("/", async (c) => {
               <StatCard title="Usage" value={`${data.usagePercent}%`} />
             </div>
             <div class="mt-4">
-              <a
-                href={`/dashboard?key=${userKey}&clear=true`}
-                class="inline-block bg-red-600 px-5 py-2 rounded-box hover:bg-red-700 transition-colors font-medium"
-                onclick="return confirm('Really clear all cache?')"
+              <form
+                method="post"
+                action="/dashboard/clear-cache"
+                onsubmit="return confirm('Really clear all cache?')"
               >
-                Clear All Cache
-              </a>
+                {queryKey && <input type="hidden" name="key" value={queryKey} />}
+                <button
+                  type="submit"
+                  class="inline-block bg-red-600 px-5 py-2 rounded-box hover:bg-red-700 transition-colors font-medium cursor-pointer"
+                >
+                  Clear All Cache
+                </button>
+              </form>
             </div>
           </section>
         </div>

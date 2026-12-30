@@ -1,13 +1,13 @@
 import {
-  AddonBuilder,
-  createRouter,
+  Cache,
+  ContentType,
   MetaDetail,
   MetaPreview,
   ShortManifestResource,
   Stream,
   Subtitle,
 } from "@stremio-addon/sdk";
-import { rateLimiter } from "hono-rate-limiter";
+import { Context, Hono } from "hono";
 import {
   buildCatalogHandler,
   buildMetaHandler,
@@ -16,289 +16,324 @@ import {
 } from "../../lib/addon.js";
 import {
   buildManifest,
+  decodeConfig,
   defaultConfig,
   UserConfig,
 } from "../../lib/manifest.js";
-// import app from "../../server.js";
-import { Hono } from "hono";
 import { getSetDecryptedSubtitle } from "../../source/kisskh-subtitle.js";
-import { Provider } from "../../source/provider.js";
-import { resourceRatelimit } from "../../utils/analytic/prometheus.js";
-import { hashMD5 } from "../../utils/crypto.js";
+import { TTL_SECS } from "../../utils/cache.js";
 import { getOrigin } from "../../utils/domain.js";
 import { ENV } from "../../utils/env.js";
-import { Logger } from "../../utils/logger.js";
-import { extractHeaderInfo, getRemainingText } from "./analytics.js";
+import { formatError, Logger, sanitizeUrl } from "../../utils/logger.js";
+import {
+  createResourceLimiter,
+  getDisplayRateLimitName,
+  RouteLimiterConfig,
+} from "../../utils/ratelimit/limiter.js";
+import { isSafePublicUrl } from "../../utils/url-validation.js";
 
 const logger = new Logger("SERVER");
-
 const stremio = new Hono();
+let cachedDefaultManifestJson: string | null = null;
 
-export function getDescription(remaining: number) {
-  const description = "Too Many Request\nRetry after";
-  getRetryAfterText(remaining);
-  return `${description} ${getRetryAfterText(remaining)}`;
-}
-export function getRetryAfterText(remaining: number) {
-  if (remaining < 60) {
-    return `${remaining} seconds`;
-  } else {
-    const minutes = Math.ceil(remaining / 60);
-    return `${minutes} minutes`;
-  }
-}
-const getName = () => `⏱️${ENV.DISPLAY_NAME}\nRate Limit`;
-const getLimiter = (
-  resource: ShortManifestResource,
-  windowMs: number = 30 * 60 * 1000,
-  limit: number = 30,
-) => {
-  const limiter = (resource: ShortManifestResource) => {
-    return rateLimiter({
-      windowMs: windowMs,
-      limit: limit,
-      keyGenerator: (c) => {
-        const { ip } = extractHeaderInfo(c);
-        const key = `${ip}`;
-        return key;
-      },
-      handler: (c) => {
-        const { ip, userAgent } = extractHeaderInfo(c);
-        const remaining = c.res.headers.get("RateLimit-Reset") ?? "5";
-        const remainingText = getRemainingText(parseInt(remaining), resource);
-        const description = getDescription(parseInt(remaining));
-        logger.warn(
-          `Rate limit | Resource: ${resource}, IP: ${ip}, Wait: ${remaining}s`,
-        );
-        const key = hashMD5(`${ip}:${userAgent}`);
-        resourceRatelimit?.inc({
-          resource,
-          key,
-          wait: remainingText,
-        });
-        const limitResponse = getResourceLimitResponse(resource, description);
-        return c.json({ ...limitResponse, retryAfter: remaining }, 200);
-      },
-    });
-  };
-  return limiter(resource);
-};
 function getResourceLimitResponse(
   resource: ShortManifestResource,
   description: string,
 ) {
-  let limitResponse = {};
+  const name = getDisplayRateLimitName();
   switch (resource) {
     case "catalog":
-      const catalogLimit: { metas: MetaPreview[] } = {
+      return {
         metas: [
           {
             id: "catalog.ratelimit",
             type: "series",
-            name: getName(),
-            description: description,
-          },
+            name,
+            description,
+          } satisfies MetaPreview,
         ],
       };
-      limitResponse = catalogLimit;
-      break;
     case "meta":
-      const metaLimit: { meta: MetaDetail } = {
+      return {
         meta: {
           id: "meta.ratelimit",
           type: "series",
-          name: getName(),
-          description: description,
-        },
+          name,
+          description,
+        } satisfies MetaDetail,
       };
-      limitResponse = metaLimit;
-      break;
     case "stream":
-      const streamsLimit: { streams: Stream[] } = {
+      return {
         streams: [
           {
-            name: getName(),
-            description: description,
+            name,
+            description,
             externalUrl: getOrigin(),
-          },
+          } satisfies Stream,
         ],
       };
-      limitResponse = streamsLimit;
-      break;
     case "subtitles":
-      const subtitlesLimit: { subtitles: Subtitle[] } = {
+      return {
         subtitles: [
           {
             label: description,
             id: "subtitles.ratelimit",
             url: getOrigin(),
             lang: "eng",
-          },
+          } satisfies Subtitle,
         ],
       };
-      limitResponse = subtitlesLimit;
-      break;
     default:
-      limitResponse = { description: description };
-      break;
+      return { description };
   }
-  return limitResponse;
 }
-const catalogLimiter = getLimiter(
+
+function createStremioLimiter(
+  resource: ShortManifestResource,
+  windowMinutes: number,
+  limit: number,
+) {
+  return createResourceLimiter({
+    resource,
+    windowMinutes,
+    limit,
+    logger,
+    buildResponse: (c, remainingSeconds, waitText) => {
+      const description = `Too Many Request\nRetry after ${waitText}`;
+      const limitResponse = getResourceLimitResponse(resource, description);
+      return c.json(
+        { ...limitResponse, retryAfter: remainingSeconds.toString() },
+        200,
+      );
+    },
+  });
+}
+
+const catalogLimiter = createStremioLimiter(
   "catalog",
-  ENV.CATALOG_WINDOW_MINUTES * 60 * 1000,
+  ENV.CATALOG_WINDOW_MINUTES,
   ENV.CATALOG_REQUEST_LIMIT,
 );
-const metaLimiter = getLimiter(
+const metaLimiter = createStremioLimiter(
   "meta",
-  ENV.META_WINDOW_MINUTES * 60 * 1000,
+  ENV.META_WINDOW_MINUTES,
   ENV.META_REQUEST_LIMIT,
 );
-const streamLimiter = getLimiter(
+const streamLimiter = createStremioLimiter(
   "stream",
-  ENV.STREAM_WINDOW_MINUTES * 60 * 1000,
+  ENV.STREAM_WINDOW_MINUTES,
   ENV.STREAM_REQUEST_LIMIT,
 );
-const subtitlesLimiter = getLimiter(
+const subtitlesLimiter = createStremioLimiter(
   "subtitles",
-  ENV.SUBTITLES_WINDOW_MINUTES * 60 * 1000,
+  ENV.SUBTITLES_WINDOW_MINUTES,
   ENV.SUBTITLES_REQUEST_LIMIT,
 );
 
-// Handle config routes
-stremio.get("/manifest.json", (c) => {
-  const manifest = buildManifest();
-  return c.json(manifest);
-});
-stremio.get("/:configBase64/manifest.json", (c) => {
-  const configBase64 = c.req.param("configBase64");
-  const config = decodeConfig(configBase64);
-  const manifest = buildManifest(config);
-  return c.json(manifest);
-});
-
-// Stremio addon routes handler
-export interface RouteConfig {
-  route: string;
-  limiter: ReturnType<typeof rateLimiter>;
-}
-const stremioRouteConfigs: RouteConfig[] = [
-  { route: "/catalog/*", limiter: catalogLimiter },
-  { route: "/meta/*", limiter: metaLimiter },
-  { route: "/stream/*", limiter: streamLimiter },
-  { route: "/subtitles/*", limiter: subtitlesLimiter },
-];
-stremioRouteConfigs.forEach((config) => {
-  stremio.use(config.route, config.limiter);
-  stremio.get(config.route, async (c) => {
-    const defaultManifest = buildManifest();
-    const builder = new AddonBuilder(defaultManifest);
-    builder.defineCatalogHandler(async (args) => {
-      return await buildCatalogHandler(args);
-    });
-    builder.defineMetaHandler(async (args) => {
-      return await buildMetaHandler(args);
-    });
-    builder.defineStreamHandler(async (args) => {
-      return await buildStreamHandler(args);
-    });
-    builder.defineSubtitlesHandler(async (args) => {
-      return await buildSubtitleHandler(args);
-    });
-    const addonRouter = createRouter(builder.getInterface());
-    const response = await addonRouter(c.req.raw);
-    if (response) {
-      c.header(
-        "Cache-Control",
-        response.headers.get("Cache-Control") || "no-cache",
-      );
-    }
-    return response || c.notFound();
-  });
-});
-
-export const decodeConfig = (configBase64: string): UserConfig => {
-  try {
-    const decoded = Buffer.from(configBase64, "base64").toString("utf-8");
-    logger.debug(`Config | ${decoded}`);
-    const config: UserConfig = JSON.parse(decoded);
-    // TODO clean up when migrate all user
-    config.catalog = config.catalog.map((id) => id.toLowerCase() as Provider);
-    config.stream = config.stream.map((id) => id.toLowerCase() as Provider);
-    return config;
-  } catch (error) {
-    logger.error(`Fail parse config | ${error}`);
-    return defaultConfig;
+function isResourceEnabled(
+  config: UserConfig,
+  resource: ShortManifestResource,
+): boolean {
+  switch (resource) {
+    case "catalog":
+      return config.catalog.length > 0;
+    case "meta":
+      return config.catalog.length > 0 && config.meta;
+    case "stream":
+    case "subtitles":
+      return config.stream.length > 0;
+    default:
+      return false;
   }
-};
+}
 
-const configStremioRoutes: RouteConfig[] = [
-  { route: "/:configBase64/catalog/*", limiter: catalogLimiter },
-  { route: "/:configBase64/meta/*", limiter: metaLimiter },
-  { route: "/:configBase64/stream/*", limiter: streamLimiter },
-  { route: "/:configBase64/subtitles/*", limiter: subtitlesLimiter },
-];
-configStremioRoutes.forEach((route) => {
-  stremio.use(route.route, route.limiter);
-  stremio.get(route.route, async (c) => {
-    const configBase64 = c.req.param("configBase64") as string;
-    const config = decodeConfig(configBase64);
-    const manifest = buildManifest(config);
-    const builder = new AddonBuilder(manifest);
-    if (manifest.resources.includes("catalog")) {
-      builder.defineCatalogHandler(async (args) => {
-        return await buildCatalogHandler(args, config);
-      });
+function parseStremioResourcePath(
+  requestUrl: string,
+  resource: ShortManifestResource,
+  hasConfigPrefix: boolean,
+): {
+  type: ContentType;
+  id: string;
+  extra: Record<string, string>;
+  config: Record<string, unknown>;
+} | null {
+  const pathname = new URL(requestUrl).pathname;
+  const segments = pathname.split("/").filter(Boolean);
+  const offset = hasConfigPrefix ? 1 : 0;
+  if (segments[offset] !== resource) return null;
+
+  const rest = segments.slice(offset + 1);
+  if (rest.length < 2 || rest.length > 3) return null;
+
+  const lastIdx = rest.length - 1;
+  const lastSeg = rest[lastIdx]!;
+  if (!lastSeg.endsWith(".json")) return null;
+  rest[lastIdx] = lastSeg.slice(0, -5);
+
+  let type: string;
+  let id: string;
+  try {
+    type = decodeURIComponent(rest[0]!);
+    id = decodeURIComponent(rest[1]!);
+  } catch {
+    return null;
+  }
+  if (!type || !id) return null;
+
+  let extra: Record<string, string> = {};
+  const rawExtra = rest[2];
+  if (rawExtra) {
+    let normalizedExtra = rawExtra;
+    if (!rawExtra.includes("=") && /%3d/i.test(rawExtra)) {
+      try {
+        normalizedExtra = decodeURIComponent(rawExtra);
+      } catch {
+        return null;
+      }
     }
-    if (
-      manifest.resources.includes("meta") ||
-      manifest.resources.some(
-        (r) => typeof r === "object" && "name" in r && r.name === "meta",
-      )
-    ) {
-      builder.defineMetaHandler(async (args) => {
-        return await buildMetaHandler(args, config);
-      });
-    }
-    if (manifest.resources.includes("stream")) {
-      builder.defineStreamHandler(async (args) => {
-        return await buildStreamHandler(args, config);
-      });
-    }
-    if (manifest.resources.includes("subtitles")) {
-      builder.defineSubtitlesHandler(async (args) => {
-        return await buildSubtitleHandler(args, config);
-      });
-    }
-    const customRouter = createRouter(builder.getInterface());
-    const response = await customRouter(c.req.raw);
-    if (response) {
-      c.header(
-        "Cache-Control",
-        response.headers.get("Cache-Control") || "no-cache",
-      );
-    }
-    return response || c.notFound();
+    extra = Object.fromEntries(new URLSearchParams(normalizedExtra));
+  }
+
+  return {
+    type: type as ContentType,
+    id,
+    extra,
+    config: {},
+  };
+}
+
+function buildCacheControl(result: Cache, isPrivate: boolean): string {
+  if (isPrivate) {
+    return "private, no-store";
+  }
+  const directives: string[] = [];
+  if (Number.isInteger(result.cacheMaxAge)) {
+    directives.push(`max-age=${result.cacheMaxAge}`);
+  }
+  if (Number.isInteger(result.staleRevalidate)) {
+    directives.push(`stale-while-revalidate=${result.staleRevalidate}`);
+  }
+  if (Number.isInteger(result.staleError)) {
+    directives.push(`stale-if-error=${result.staleError}`);
+  }
+  return directives.length > 0 ? `${directives.join(", ")}, public` : "no-cache";
+}
+
+async function handleResourceRequest(
+  c: Context,
+  resource: ShortManifestResource,
+  config: UserConfig,
+  hasConfigPrefix: boolean,
+) {
+  if (!isResourceEnabled(config, resource)) {
+    return c.json({ err: "resource not found" }, 404, {
+      "Access-Control-Allow-Origin": "*",
+    });
+  }
+
+  const parsed = parseStremioResourcePath(c.req.url, resource, hasConfigPrefix);
+  if (!parsed) {
+    return c.notFound();
+  }
+
+  let result: Cache;
+  switch (resource) {
+    case "catalog":
+      result = await buildCatalogHandler(parsed, config);
+      break;
+    case "meta":
+      result = await buildMetaHandler(parsed, config);
+      break;
+    case "stream":
+      result = await buildStreamHandler(parsed, config);
+      break;
+    case "subtitles":
+      result = await buildSubtitleHandler(parsed, config);
+      break;
+    default:
+      return c.json({ err: "resource not found" }, 404);
+  }
+
+  const isPrivate =
+    resource === "stream" && Boolean(config.tbKey || config.mfpPass);
+  return c.json(result, 200, {
+    "Access-Control-Allow-Origin": "*",
+    "Cache-Control": buildCacheControl(result, isPrivate),
   });
+}
+
+// Handle manifest routes
+stremio.get("/manifest.json", (c) => {
+  if (!cachedDefaultManifestJson) {
+    cachedDefaultManifestJson = JSON.stringify(buildManifest());
+  }
+  c.header("Content-Type", "application/json; charset=utf-8");
+  c.header("Access-Control-Allow-Origin", "*");
+  return c.body(cachedDefaultManifestJson, 200);
 });
+
+stremio.get("/:configBase64/manifest.json", (c) => {
+  const config = decodeConfig(c.req.param("configBase64"));
+  return c.json(buildManifest(config));
+});
+
+const resourceRoutes: Array<{
+  resource: ShortManifestResource;
+  limiter: RouteLimiterConfig["limiter"];
+}> = [
+  { resource: "catalog", limiter: catalogLimiter },
+  { resource: "meta", limiter: metaLimiter },
+  { resource: "stream", limiter: streamLimiter },
+  { resource: "subtitles", limiter: subtitlesLimiter },
+];
+
+for (const { resource, limiter } of resourceRoutes) {
+  stremio.use(`/${resource}/*`, limiter);
+  stremio.get(`/${resource}/*`, (c) =>
+    handleResourceRequest(c, resource, defaultConfig, false),
+  );
+
+  stremio.use(`/:configBase64/${resource}/*`, limiter);
+  stremio.get(`/:configBase64/${resource}/*`, (c) => {
+    const config = decodeConfig(c.req.param("configBase64"));
+    return handleResourceRequest(c, resource, config, true);
+  });
+}
 
 // Serve decrypted subtitles
+stremio.use("/subtitle/*", subtitlesLimiter);
 stremio.get("/subtitle/:url{.*}", async (c) => {
-  const encodedUrl = c.req.param("url");
+  let targetUrl: string;
+  try {
+    const parsedReq = new URL(c.req.url);
+    const rawSuffix =
+      parsedReq.pathname.slice("/subtitle/".length) + parsedReq.search;
+    targetUrl = /^https?%3a/i.test(rawSuffix)
+      ? decodeURIComponent(rawSuffix)
+      : rawSuffix;
+  } catch {
+    return c.text("Invalid subtitle URL", 400);
+  }
+
+  if (!isSafePublicUrl(targetUrl)) {
+    return c.text("Invalid subtitle URL", 400);
+  }
 
   try {
-    const decryptedSubtitle = await getSetDecryptedSubtitle(encodedUrl);
+    const decryptedSubtitle = await getSetDecryptedSubtitle(targetUrl);
     if (decryptedSubtitle) {
       return c.text(decryptedSubtitle, 200, {
         "Content-Type": "text/vtt; charset=utf-8;",
         "Access-Control-Allow-Origin": "*",
+        "Cache-Control": `max-age=${TTL_SECS.stream}, public`,
       });
-    } else {
-      logger.error(`Missing decrypted subtitle | ${encodedUrl}`);
-      return c.text("Subtitle not found or decryption failed", 404);
     }
+    logger.warn(`Missing decrypted subtitle | ${sanitizeUrl(targetUrl)}`);
+    return c.text("Subtitle not found or decryption failed", 404);
   } catch (error) {
-    logger.error(`Fail decrypted subtitle | ${error}`);
+    logger.warn(
+      `Fail decrypted subtitle | ${sanitizeUrl(targetUrl)} | ${formatError(error)}`,
+    );
     return c.text("Invalid subtitle URL", 400);
   }
 });

@@ -1,5 +1,5 @@
-import { bigint, index, pgTable, text, timestamp } from "drizzle-orm/pg-core";
-import { unique } from "drizzle-orm/pg-core/unique-constraint";
+import { bigint, index, pgTable, text, unique } from "drizzle-orm/pg-core";
+import { timestamps } from "./common.js";
 import { providerContent } from "./provider_content.js";
 
 export const stream = pgTable(
@@ -8,7 +8,7 @@ export const stream = pgTable(
     id: text("id").primaryKey(),
     providerContentId: text("provider_content_id")
       .notNull()
-      .references(() => providerContent.id),
+      .references(() => providerContent.id, { onDelete: "cascade" }),
     provider: text("provider").notNull(),
     externalId: text("external_id"),
     season: text("season").notNull(),
@@ -19,25 +19,12 @@ export const stream = pgTable(
     resolution: text("resolution"),
     size: text("size"),
     duration: text("duration"),
-    createdAt: timestamp("created_at", {
-      withTimezone: true,
-      mode: "date",
-    })
-      .notNull()
-      .defaultNow(),
-    updatedAt: timestamp("updated_at", {
-      withTimezone: true,
-      mode: "date",
-    })
-      .notNull()
-      .defaultNow()
-      .$onUpdate(() => new Date()),
+    ...timestamps(),
     ttl: bigint("ttl", { mode: "number" }),
   },
   (table) => [
     unique("uq_stream_url").on(table.url),
     unique("uq_stream_hash").on(table.hash),
-    index("idx_stream_provider_id").on(table.providerContentId),
     index("idx_stream_provider_season_episode").on(
       table.providerContentId,
       table.season,

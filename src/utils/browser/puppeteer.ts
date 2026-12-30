@@ -2,31 +2,92 @@
 /// <reference lib="dom.iterable" />
 
 import { load } from "cheerio";
-import puppeteer, { CookieData, Handler, Page } from "puppeteer";
+import type {
+  Browser,
+  BrowserContext,
+  CDPSession,
+  CookieData,
+  Handler,
+  Page,
+} from "puppeteer-core";
 import { OUO_HOSTS } from "../../source/web/ouo.js";
-import { matchesAnyHost, matchesHost } from "../../utils/url-validation.js";
-import { PIXELDRAIN_HOST } from "../constant.js";
+import { MKVDRAMA_HOST, PIXELDRAIN_HOST } from "../constant.js";
 import { ENV } from "../env.js";
 import { handleError } from "../error.js";
-import { Logger } from "../logger.js";
+import { formatError, Logger, sanitizeUrl } from "../logger.js";
+import { isSafePublicUrl, matchesAnyHost, matchesHost } from "../url-validation.js";
 
 const logger = new Logger("PUPPETEER");
 const FINAL_HOSTS = [...OUO_HOSTS, PIXELDRAIN_HOST];
+const NOT_FINAL_HOSTS = [
+  "sl.buisthainan.com",
+  "send.cm",
+  "send.now",
+  "cloudflare.com",
+  "challenges.cloudflare.com",
+  "google.com",
+  "gstatic.com",
+  "jsdelivr.net",
+];
 
-export async function getBrowser() {
+function isNotFinalHost(reqUrl: string): boolean {
+  try {
+    const host = new URL(reqUrl).hostname.toLowerCase();
+    if (
+      host === "send.cm" ||
+      host === "send.now" ||
+      host === "sl.buisthainan.com"
+    ) {
+      return true;
+    }
+    if (matchesHost(host, MKVDRAMA_HOST)) {
+      return true;
+    }
+    return NOT_FINAL_HOSTS.some(
+      (h) =>
+        h !== "send.cm" &&
+        h !== "send.now" &&
+        (host === h || host.endsWith(`.${h}`)),
+    );
+  } catch {
+    return true;
+  }
+}
+
+export async function getBrowser(): Promise<Browser | null> {
+  if (!ENV.PUPPETEER_WS_ENDPOINT) {
+    logger.warn("PUPPETEER_WS_ENDPOINT is not configured");
+    return null;
+  }
+  const puppeteer = (await import("puppeteer-core")).default;
+  const headers: Record<string, string> = {};
+  if (ENV.PUPPETEER_AUTH_HEADER) {
+    headers.Authorization = ENV.PUPPETEER_AUTH_HEADER;
+  }
   return await puppeteer.connect({
-    browserWSEndpoint: ENV.PUPPETEER_WS_ENDPOINT, // ws://localhost:3000
-    headers: {
-      Authorization: `${ENV.PUPPETEER_AUTH_HEADER}`,
-    },
+    browserWSEndpoint: ENV.PUPPETEER_WS_ENDPOINT,
+    headers,
+    protocolTimeout: ENV.PUPPETEER_TIMEOUT_MS,
   });
 }
 
-function parseFormFields(html: string, formSelector: string): string {
+function extractFormSubmission(
+  html: string,
+  formSelector: string,
+  baseUrl: string,
+): { actionUrl: string; postData: string } {
   const $ = load(html);
   const form = $(formSelector);
-  if (!form.length) return "";
-
+  if (!form.length) {
+    return { actionUrl: baseUrl, postData: "" };
+  }
+  const rawAction = form.attr("action") || baseUrl;
+  let actionUrl = baseUrl;
+  try {
+    actionUrl = new URL(rawAction, baseUrl).toString();
+  } catch {
+    actionUrl = baseUrl;
+  }
   const params = new URLSearchParams();
   form.find("input").each((_, el) => {
     const name = $(el).attr("name");
@@ -35,106 +96,147 @@ function parseFormFields(html: string, formSelector: string): string {
       params.append(name, value);
     }
   });
-  return params.toString();
+  return { actionUrl, postData: params.toString() };
 }
 
-const PAGE_WAIT_MS = 5000;
-export async function getPuppeteerRequest(
-  url: string,
-  cookies?: any,
-  userAgent?: string,
-) {
-  const browser = await getBrowser();
-  browser.setCookie(...(cookies || []));
-  const page = await browser.newPage();
-  let html = "";
-  page.setUserAgent({ userAgent: userAgent || ENV.USER_AGENT });
-  try {
-    await page.goto(url, {
-      waitUntil: "networkidle0",
-      timeout: 5000,
-    });
-    html = await page.content();
-    // await page.evaluate(() => {
-    //   const script = document.querySelector("script");
-    //   if (!script) return;
-    //   script();
-    // });
-    // await page.waitForSelector('div[class^="z_81fjv"]');
-  } catch (error) {
-    console.error(error);
-  } finally {
-    await page.close();
-    await browser.close();
+interface CdpRedirectOptions {
+  targetUrl: string;
+  cookies?: CookieData[];
+  userAgent?: string;
+  method: "GET" | "POST";
+  postData?: string;
+  formSelector?: string;
+}
+
+async function resolveRedirectedUrlCDP(
+  options: CdpRedirectOptions,
+): Promise<string | null> {
+  const { targetUrl, cookies, userAgent, method, formSelector } = options;
+  if (!isSafePublicUrl(targetUrl)) {
+    logger.warn(`Blocked unsafe CDP target URL | ${sanitizeUrl(targetUrl)}`);
+    return null;
   }
-  return html;
-}
-// export async function getPuppeteerRequest(
-//   url: string,
-//   cookies?: any,
-//   userAgent?: string,
-// ) {
-//   const browser = await getBrowser();
-//   browser.setCookie(...(cookies || []));
-//   const page = await browser.newPage();
-//   if (userAgent) {
-//     page.setUserAgent({ userAgent });
-//   }
-//   let xhrStatus = null;
-//   const downloadDataPromise = page
-//     .waitForResponse(
-//       (resp) => {
-//         if (
-//           resp.url().includes("_l_krc_uo") ||
-//           resp.url().includes("oe_pq_invxe_l")
-//         ) {
-//           xhrStatus = resp.status();
-//           return resp.status() === 200;
-//         }
-//         return false;
-//       },
-//       { timeout: PAGE_WAIT_MS },
-//     )
-//     .catch(() => null);
-//   await page.goto(url, {
-//     waitUntil: "load",
-//     timeout: 5000,
-//   });
-//   const downloadResponse = await downloadDataPromise;
-//   if (downloadResponse) {
-//     logger.log(`Download data XHR completed in ms`);
-//     await new Promise((r) => setTimeout(r, 1500));
-//   } else {
-//     logger.log(
-//       `Download XHR not detected (xhr status: ${xhrStatus}), waiting for selectors...`,
-//     );
-//     try {
-//       await page.waitForSelector(".soraddlx, .soraddl, .soradd", {
-//         timeout: PAGE_WAIT_MS,
-//       });
-//       await new Promise((r) => setTimeout(r, 500));
-//     } catch {
-//       logger.log(
-//         `No download sections appeared within ${PAGE_WAIT_MS}ms`,
-//       );
-//     }
-//   }
 
-//   const content = await page.content();
-//   // const cookies = await browser.cookies();
-//   await browser.close();
-//   return { content, cookies };
-// }
-const NOT_FINAL_HOSTS = [
-  "sl.buisthainan.com",
-  "mkvdrama",
-  "send",
-  "cloudflare",
-  "google",
-  "gstatic",
-  "jsdelivr",
-  "turnstile",
-];
+  let postData = options.postData;
+  let redirectLocation: string | undefined;
+
+  let browser: Browser | null = null;
+  let context: BrowserContext | null = null;
+  let page: Page | null = null;
+  let client: CDPSession | null = null;
+
+  try {
+    browser = await getBrowser();
+    if (!browser) return null;
+
+    context = await browser.createBrowserContext();
+    if (cookies && cookies.length > 0) {
+      await context.setCookie(...cookies);
+    }
+    page = await context.newPage();
+    await page.setUserAgent({ userAgent: userAgent || ENV.USER_AGENT });
+    client = await page.createCDPSession();
+    await client.send("Network.enable");
+
+    let navigateUrl = targetUrl;
+    if (method === "POST" && formSelector && !postData) {
+      await page.goto(targetUrl, {
+        waitUntil: "domcontentloaded",
+        timeout: 10000,
+      });
+      const html = await page.content();
+      const extracted = extractFormSubmission(html, formSelector, page.url());
+      navigateUrl = extracted.actionUrl;
+      postData = extracted.postData;
+      if (!isSafePublicUrl(navigateUrl)) {
+        logger.warn(
+          `Blocked unsafe form action | ${sanitizeUrl(navigateUrl)}`,
+        );
+        return null;
+      }
+      logger.trace(`form action ${sanitizeUrl(navigateUrl)}`);
+    }
+
+    const onRequestSent: Handler<any> = (params) => {
+      if (params.type !== "Document") return;
+      const reqUrl: string = params.request?.url || "";
+      logger.trace(`reqUrl ${sanitizeUrl(reqUrl)}`);
+      if (
+        reqUrl.startsWith("http") &&
+        !isNotFinalHost(reqUrl) &&
+        !redirectLocation
+      ) {
+        redirectLocation = reqUrl.split("?__cf_chl")[0];
+      }
+      if (
+        method === "GET" &&
+        params.documentURL &&
+        matchesAnyHost(params.documentURL, FINAL_HOSTS)
+      ) {
+        redirectLocation = params.documentURL;
+      }
+    };
+
+    if (method === "POST") {
+      await page.setRequestInterception(true);
+      let interceptedPrimary = false;
+      page.on("request", (interceptRequest) => {
+        if (!interceptedPrimary && interceptRequest.isNavigationRequest()) {
+          interceptedPrimary = true;
+          void interceptRequest
+            .continue({
+              method: "POST",
+              headers: {
+                ...interceptRequest.headers(),
+                "Content-Type": "application/x-www-form-urlencoded",
+              },
+              ...(postData !== undefined ? { postData } : {}),
+            })
+            .catch(() => {});
+        } else {
+          void interceptRequest.continue().catch(() => {});
+        }
+      });
+    }
+
+    client.on("Network.requestWillBeSent", onRequestSent);
+    try {
+      await page.goto(navigateUrl, {
+        waitUntil: method === "POST" ? "domcontentloaded" : "load",
+        timeout: method === "POST" ? 10000 : ENV.PUPPETEER_TIMEOUT_MS,
+      });
+      if (!redirectLocation) {
+        await new Promise((r) => setTimeout(r, 300));
+      }
+    } catch (error) {
+      handleError(
+        error,
+        logger,
+        `Fail ${method} CDP request ${sanitizeUrl(targetUrl)}`,
+      );
+    } finally {
+      client.off("Network.requestWillBeSent", onRequestSent);
+    }
+
+    if (redirectLocation) {
+      logger.log(
+        `redirected (CDP): ${sanitizeUrl(targetUrl)} → ${sanitizeUrl(redirectLocation)}`,
+      );
+      return redirectLocation;
+    }
+    return null;
+  } catch (cdpErr) {
+    logger.error(
+      `CDP resolution failed | ${sanitizeUrl(targetUrl)} | ${formatError(cdpErr)}`,
+    );
+    return null;
+  } finally {
+    if (client) await client.detach().catch(() => {});
+    if (page) await page.close().catch(() => {});
+    if (context) await context.close().catch(() => {});
+    if (browser) await browser.disconnect().catch(() => {});
+  }
+}
 
 export async function postRedirectedUrlCDP(
   targetUrl: string,
@@ -143,182 +245,24 @@ export async function postRedirectedUrlCDP(
   userAgent?: string,
   formSelector?: string,
 ) {
-  let redirectedUrl = "";
-  const browser = await getBrowser();
-  if (cookies) browser.setCookie(...cookies);
-  try {
-    const page: Page = await browser.newPage();
-    page.setUserAgent({ userAgent: userAgent || ENV.USER_AGENT });
-    await page.setRequestInterception(true);
-    const client = await page.createCDPSession();
-    await client.send("Network.enable");
-
-    let formActionUrl = targetUrl;
-    if (formSelector && !postData) {
-      await page.goto(targetUrl, {
-        waitUntil: "domcontentloaded",
-        timeout: 10000,
-      });
-      const html = await page.content();
-      const $ = load(html);
-      formActionUrl = $(formSelector).attr("action") || targetUrl;
-      postData = parseFormFields(html, formSelector);
-      logger.trace(`form action ${formActionUrl}`);
-      logger.trace(`parsed postData ${postData?.substring(0, 80)}`);
-    }
-
-    // for (const link of cLinks) {
-    let redirectLocation: string | undefined;
-    const changeToPost: Handler<any> = (interceptRequest) => {
-      var data = {
-        method: "POST",
-        postData: postData,
-      };
-      interceptRequest.continue(data);
-    };
-    const onRequestSent: Handler<any> = (params) => {
-      // Capture redirect response Location header
-      logger.trace(`onRequestSent params ${params.documentURL}`);
-      // Also capture any request to an external domain (follow-up after redirect)
-      // Request modified... finish sending!
-      const reqUrl = params.request?.url || "";
-
-      logger.trace(`reqUrl ${reqUrl}`);
-      if (
-        reqUrl.startsWith("http") &&
-        !NOT_FINAL_HOSTS.some((host) => reqUrl.includes(host))
-      ) {
-        if (!redirectLocation) {
-          redirectLocation = reqUrl.split("?__cf_chl")[0];
-          if (redirectLocation) redirectedUrl = redirectLocation;
-        }
-      }
-      return;
-    };
-
-    page.on("request", changeToPost);
-    client.on("Network.requestWillBeSent", onRequestSent);
-    logger.trace(`on request: ${formActionUrl}`);
-    try {
-      // Trigger a navigation to the _c/ URL via fetch (it will fail due to CORS,
-      // but CDP captures the redirect before the CORS error)
-      await page.goto(formActionUrl, {
-        waitUntil: "domcontentloaded",
-        timeout: 10000,
-      });
-      // // Brief wait for CDP events to arrive
-      await new Promise((r) => setTimeout(r, 500));
-    } catch (error) {
-      handleError(error, logger, `Fail post CDP request ${targetUrl}`);
-    }
-    // client.off("Network.requestWillBeSent", onRequestSent);
-    logger.trace(`off request: ${targetUrl}`);
-    if (redirectLocation) {
-      logger.log(`redirected (CDP): ${targetUrl} → ${redirectLocation}`);
-      return redirectLocation;
-    }
-    await page.close();
-  } catch (cdpErr) {
-    logger.error(`CDP resolution failed: ${cdpErr}`);
-  } finally {
-    await browser.disconnect();
-  }
-  return redirectedUrl;
+  const opts: CdpRedirectOptions = { targetUrl, method: "POST" };
+  if (postData !== undefined) opts.postData = postData;
+  if (cookies !== undefined) opts.cookies = cookies;
+  if (userAgent !== undefined) opts.userAgent = userAgent;
+  if (formSelector !== undefined) opts.formSelector = formSelector;
+  return (await resolveRedirectedUrlCDP(opts)) ?? "";
 }
 
 /**
  * Turn on capture network events and get redirected url
- * @param targetUrl
- * @param cookies
- * @param userAgent
- * @returns redirectedUrl
  */
 export async function getRedirectedUrlCDP(
   targetUrl: string,
   cookies?: CookieData[],
   userAgent?: string,
 ) {
-  let redirectedUrl: string | null = "";
-  const browser = await getBrowser();
-  if (cookies) browser.setCookie(...cookies);
-  try {
-    const page: Page = await browser.newPage();
-    page.setUserAgent({ userAgent: userAgent || ENV.USER_AGENT });
-    const client = await page.createCDPSession();
-    await client.send("Network.enable");
-    let redirectLocation: string | undefined;
-    const onRequestSent: Handler<any> = (params) => {
-      // Capture redirect response Location header
-      logger.trace(`onRequestSent params ${params.documentURL}`);
-      // Also capture any request to an external domain (follow-up after redirect)
-      const reqUrl = params.request?.url || "";
-      logger.log(`reqUrl ${reqUrl}`);
-      if (
-        reqUrl.startsWith("http") &&
-        !NOT_FINAL_HOSTS.some((host) => reqUrl.includes(host))
-      ) {
-        logger.trace(`redirectLocation ${redirectLocation}`);
-        if (!redirectLocation) {
-          redirectLocation = reqUrl.split("?__cf_chl")[0];
-          if (redirectLocation) redirectedUrl = redirectLocation;
-        }
-      }
-      if (matchesAnyHost(params.documentURL, FINAL_HOSTS)) {
-        redirectLocation = params.documentURL;
-        return;
-      }
-      return;
-    };
-
-    client.on("Network.requestWillBeSent", onRequestSent);
-    logger.trace(`on request: ${targetUrl}`);
-    try {
-      // Trigger a navigation to the _c/ URL via fetch (it will fail due to CORS,
-      // but CDP captures the redirect before the CORS error)
-      await page.goto(targetUrl, {
-        waitUntil: "load",
-        timeout: ENV.PUPPETEER_TIMEOUT_MS,
-      });
-      // Brief wait for CDP events to arrive
-      await new Promise((r) => setTimeout(r, 500));
-    } catch (error) {
-      handleError(error, logger, `Fail CDP request ${targetUrl}`);
-    }
-    client.off("Network.requestWillBeSent", onRequestSent);
-    logger.trace(`off request: ${targetUrl}`);
-    if (redirectLocation) {
-      logger.log(`redirected (CDP): ${targetUrl} → ${redirectLocation}`);
-      return redirectLocation;
-    }
-
-    await client.detach().catch(() => {});
-  } catch (cdpErr) {
-    logger.error(`CDP resolution failed: ${cdpErr}`);
-  } finally {
-    await browser.disconnect();
-  }
-  return redirectedUrl ? redirectedUrl : null;
+  const opts: CdpRedirectOptions = { targetUrl, method: "GET" };
+  if (cookies !== undefined) opts.cookies = cookies;
+  if (userAgent !== undefined) opts.userAgent = userAgent;
+  return await resolveRedirectedUrlCDP(opts);
 }
-
-// export async function scrapeWithRemoteBrowser(
-//   targetUrl: string,
-//   cookies?: CookieData[],
-// ) {
-//   const browser = await getBrowser();
-//   try {
-//     if (cookies && cookies.length > 0) browser.setCookie(...cookies);
-//     const page: Page = await browser.newPage();
-//     logger.log(`broswer cookies ${JSON.stringify(await browser.cookies())}`);
-//     page;
-//     await page.goto(targetUrl, {
-//       waitUntil: "domcontentloaded",
-//       timeout: 20000,
-//     });
-//     logger.log(`page title ${await page.url()}`);
-//     // Get your link
-//     const rawResult = await page.evaluate(() => {});
-//   } finally {
-//     // This only closes the TAB, not the whole browser process!
-//     await browser.disconnect();
-//   }
-// }

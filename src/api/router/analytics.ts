@@ -1,64 +1,75 @@
 import { ShortManifestResource } from "@stremio-addon/sdk";
-import { Context, Hono } from "hono";
+import { Hono } from "hono";
 import prometheusClient, {
-  clientViews,
   currentVisitors,
   resourceViews,
 } from "../../utils/analytic/prometheus.js";
 import { umami } from "../../utils/analytic/umami.js";
 import { API, STREAMS, SUBTITLES } from "../../utils/constant.js";
+import { hashMD5, timingSafeEqualStrings } from "../../utils/crypto.js";
 import { ENV } from "../../utils/env.js";
-import { hashMD5 } from "../../utils/crypto.js";
+import { Logger } from "../../utils/logger.js";
+import {
+  createResourceLimiter,
+  extractHeaderInfo,
+} from "../../utils/ratelimit/limiter.js";
 
+const VISITOR_TTL_MS = 15 * 60 * 1000;
+const MAX_TRACKED_VISITORS = 50_000;
+const logger = new Logger("ANALYTICS");
 const analytics = new Hono();
-const visitors = new Set<string>();
+const visitorExpiry = new Map<string, number>();
 
-export function extractHeaderInfo(c: Context) {
-  const ip =
-    c.req.header("x-forwarded-for") ||
-    c.req.header("cf-connecting-ip") ||
-    "unknown";
-  const country = c.req.header("cf-ipcountry") || "";
-  const url = c.req.url;
-  const origin = c.req.header("origin") || c.req.header("referer") || "";
-  const userAgent = c.req.header("user-agent") || "";
-  return { ip, country, url, origin, userAgent };
-}
-
-export function getRemainingText(
-  remaining: number,
-  resource: ShortManifestResource,
-) {
-  let minutes = ENV.CATALOG_WINDOW_MINUTES;
-  switch (resource) {
-    case "catalog":
-      minutes = ENV.CATALOG_WINDOW_MINUTES;
-      break;
-    case "meta":
-      minutes = ENV.META_WINDOW_MINUTES;
-      break;
-    case "stream":
-      minutes = ENV.STREAM_WINDOW_MINUTES;
-      break;
-    case "subtitles":
-      minutes = ENV.SUBTITLES_WINDOW_MINUTES;
-      break;
+const visitorSweepTimer = setInterval(() => {
+  const now = Date.now();
+  let changed = false;
+  for (const [key, expiresAt] of visitorExpiry) {
+    if (expiresAt <= now) {
+      visitorExpiry.delete(key);
+      changed = true;
+    }
   }
-  const ratio = remaining / minutes;
-  if (ratio > 0.66) {
-    return "HIGH";
-  } else if (ratio > 0.33) {
-    return "MEDIUM";
+  if (changed) {
+    currentVisitors?.set(visitorExpiry.size);
   }
-  return "LOW";
-}
+}, 60_000);
+visitorSweepTimer.unref?.();
 
 if (ENV.PROMETHEUS_ENABLED) {
-  analytics.get("/metrics", async (c) => {
-    return c.text(await prometheusClient.register.metrics(), 200, {
-      headers: [`Content-Type: ${prometheusClient.register.contentType}`],
-    });
+  const metricsLimiter = createResourceLimiter({
+    resource: "metrics",
+    windowMinutes: 1,
+    limit: 60,
+    logger,
+    buildResponse: (c, remainingSeconds) =>
+      c.text("Too Many Requests", 429, {
+        "Retry-After": remainingSeconds.toString(),
+      }),
   });
+
+  analytics.use("/metrics", metricsLimiter);
+  analytics.get("/metrics", async (c) => {
+    if (ENV.METRICS_TOKEN) {
+      const auth = c.req.header("authorization") || "";
+      const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+      if (!token || !timingSafeEqualStrings(token, ENV.METRICS_TOKEN)) {
+        return c.text("Unauthorized", 401, {
+          "WWW-Authenticate": "Bearer",
+        });
+      }
+    }
+    c.header("Content-Type", prometheusClient.register.contentType);
+    return c.text(await prometheusClient.register.metrics(), 200);
+  });
+}
+
+function classifyResource(pathname: string): ShortManifestResource | "api" {
+  if (pathname.startsWith(`/${API}/`)) return "api";
+  if (pathname.startsWith("/catalog/")) return "catalog";
+  if (pathname.startsWith("/meta/")) return "meta";
+  if (pathname.startsWith("/stream/")) return "stream";
+  if (pathname.startsWith("/subtitles/")) return "subtitles";
+  return "api";
 }
 
 analytics.on(
@@ -76,33 +87,50 @@ analytics.on(
     `/${API}/${SUBTITLES}/*`,
   ],
   async (c, next) => {
-    const { ip, origin, url, country, userAgent } = extractHeaderInfo(c);
+    await next();
+
+    if (
+      c.res.status < 200 ||
+      c.res.status >= 300 ||
+      c.res.headers.has("Retry-After")
+    ) {
+      return;
+    }
+
+    const { ip, origin, country, userAgent } = extractHeaderInfo(c);
     const key = hashMD5(`${ip}:${userAgent}`);
     const config = c.req.param("configBase64");
-    const hideConfigUrl = url.replace(`/${config}`, "");
-    const resource: ShortManifestResource | "api" = url.includes("/catalog")
-      ? "catalog"
-      : url.includes("/meta")
-        ? "meta"
-        : url.includes("/stream")
-          ? "stream"
-          : url.includes("/subtitles")
-            ? "subtitles"
-            : "api";
-    if (!visitors.has(key)) {
-      umami?.track({ url: hideConfigUrl, ip, country, origin, userAgent });
+    const pathname =
+      config && c.req.path.startsWith(`/${config}/`)
+        ? c.req.path.slice(config.length + 1)
+        : c.req.path;
+    const search = new URL(c.req.url).search;
+    const resource = classifyResource(pathname);
+    const now = Date.now();
+    const existingExpiry = visitorExpiry.get(key);
+    const isNewVisitor = existingExpiry === undefined || existingExpiry <= now;
+
+    if (isNewVisitor) {
+      if (visitorExpiry.size >= MAX_TRACKED_VISITORS && !visitorExpiry.has(key)) {
+        const oldestKey = visitorExpiry.keys().next().value;
+        if (oldestKey !== undefined) visitorExpiry.delete(oldestKey);
+      }
+      Promise.resolve(
+        umami?.track({
+          url: `${pathname}${search}`,
+          ip,
+          country,
+          origin,
+          userAgent,
+        }),
+      ).catch(() => {});
+    } else {
+      visitorExpiry.delete(key);
     }
-    visitors.add(key);
-    setTimeout(
-      () => {
-        visitors.delete(key);
-      },
-      15 * 60 * 1000, // 15 minutes
-    );
-    resourceViews?.inc({ resource: resource });
-    currentVisitors?.set(visitors.size);
-    clientViews?.inc({ key });
-    await next();
+
+    visitorExpiry.set(key, now + VISITOR_TTL_MS);
+    resourceViews?.inc({ resource });
+    currentVisitors?.set(visitorExpiry.size);
   },
 );
 

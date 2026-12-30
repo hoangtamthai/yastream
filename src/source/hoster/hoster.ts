@@ -11,12 +11,16 @@ import {
 import { cleanUrl } from "../../utils/format.js";
 import { Quality, toResolution } from "../../utils/info.js";
 import { Logger } from "../../utils/logger.js";
-import { getMediaflowproxyTranscodeUrl } from "../../utils/mediaflowproxy.js";
+import {
+  isSafePublicUrl,
+  matchesAnyHost,
+  matchesHost,
+  matchesHosterLabel,
+} from "../../utils/url-validation.js";
 import { getTorboxStreamUrl } from "../debrid/torbox.js";
 import { Provider } from "../provider.js";
 import { getPixeldrainDownloadUrl } from "./pixeldrain.js";
 import { getSendDownloadUrl, SEND_HOSTS } from "./send.js";
-import { matchesHost, matchesAnyHost } from "../../utils/url-validation.js";
 
 export interface EpisodeHoster {
   ep: number;
@@ -27,7 +31,7 @@ export interface EpisodeHoster {
 }
 
 const logger = new Logger("HOSTER");
-export const enum Hoster {
+export enum Hoster {
   PIXELDRAIN = "pixeldrain",
   GOFILE = "gofile",
   SEND = "send",
@@ -35,100 +39,7 @@ export const enum Hoster {
   VIKING = "viking",
 }
 
-export function filterHosterUrlsFromUrls(urls: string[]) {
-  let pixeldrainUrls: string[] = [];
-  let gofileUrls: string[] = [];
-  let sendUrls: string[] = [];
-  let megaUrls: string[] = [];
-  let vikingUrls: string[] = [];
-  urls.forEach((url) => {
-    switch (true) {
-      case matchesHost(url, PIXELDRAIN_HOST):
-        pixeldrainUrls.push(cleanUrl(url));
-        break;
-      case matchesHost(url, GOFILE_HOST):
-        gofileUrls.push(cleanUrl(url));
-        break;
-      case matchesHost(url, MEGA_HOST):
-        megaUrls.push(cleanUrl(url));
-        break;
-      case matchesHost(url, VIKING_HOST):
-        vikingUrls.push(cleanUrl(url));
-        break;
-      case matchesAnyHost(url, SEND_HOSTS):
-        sendUrls.push(cleanUrl(url));
-        break;
-      default:
-        break;
-    }
-  });
-  logger.log(`PIXELDRAIN ${pixeldrainUrls.length}`);
-  logger.log(`GOFILE ${gofileUrls.length}`);
-  logger.log(`MEGA ${megaUrls.length}`);
-  logger.log(`VIKING ${vikingUrls.length}`);
-  logger.log(`SEND ${sendUrls.length}`);
-  return { pixeldrainUrls, gofileUrls, megaUrls, vikingUrls, sendUrls };
-}
-
-export function hosterToStream(
-  urls: string[],
-  episodes: EpisodeHoster[],
-  quality: Quality,
-  providerContentId: string,
-  provider: Provider,
-  externalId: string,
-  season: string,
-) {
-  const { pixeldrainUrls, gofileUrls, megaUrls, vikingUrls, sendUrls } =
-    filterHosterUrlsFromUrls(urls.flat());
-  const streamRows = episodes
-    .map((episode) => {
-      const streamEpisodeRows = episode.data.map((hosterData) => {
-        const hoster = hosterData.hoster;
-        let url = "";
-        switch (hoster) {
-          case Hoster.PIXELDRAIN:
-            url = pixeldrainUrls.shift()!;
-            break;
-          case Hoster.GOFILE:
-            url = gofileUrls.shift()!;
-            break;
-          case Hoster.MEGA:
-            url = megaUrls.shift()!;
-            break;
-          case Hoster.VIKING:
-            url = vikingUrls.shift()!;
-            break;
-          case Hoster.SEND:
-            url = sendUrls.shift()!;
-            break;
-          default:
-            break;
-        }
-        const size = hosterData.size.toString();
-        const streamResolution = toResolution(quality);
-        const resolution = `${streamResolution.width}x${streamResolution.height}`;
-        const streamRow: StreamInsert = {
-          id: uuidv7(),
-          providerContentId,
-          provider,
-          externalId,
-          resolution: resolution,
-          size,
-          season,
-          episode: episode.ep.toString(),
-          url,
-          ttl: TTL_MS.stream,
-        };
-        return streamRow;
-      });
-      return streamEpisodeRows;
-    })
-    .flat();
-  return streamRows;
-}
-
-export function getHosterFromUrl(url: string) {
+export function getHosterFromUrl(url: string): Hoster | null {
   switch (true) {
     case matchesHost(url, PIXELDRAIN_HOST):
       return Hoster.PIXELDRAIN;
@@ -145,6 +56,80 @@ export function getHosterFromUrl(url: string) {
   }
 }
 
+export function getHosterFromLabel(label: string): Hoster | null {
+  if (matchesHosterLabel(label, PIXELDRAIN_HOST)) return Hoster.PIXELDRAIN;
+  if (matchesHosterLabel(label, GOFILE_HOST)) return Hoster.GOFILE;
+  if (matchesHosterLabel(label, MEGA_HOST)) return Hoster.MEGA;
+  if (matchesHosterLabel(label, VIKING_HOST)) return Hoster.VIKING;
+  if (SEND_HOSTS.some((h) => matchesHosterLabel(label, h))) return Hoster.SEND;
+  return null;
+}
+
+function groupUrlsByHoster(urls: string[]): Record<Hoster, string[]> {
+  const grouped: Record<Hoster, string[]> = {
+    [Hoster.PIXELDRAIN]: [],
+    [Hoster.GOFILE]: [],
+    [Hoster.SEND]: [],
+    [Hoster.MEGA]: [],
+    [Hoster.VIKING]: [],
+  };
+  for (const url of urls) {
+    const hoster = getHosterFromUrl(url);
+    if (hoster) {
+      grouped[hoster].push(cleanUrl(url));
+    }
+  }
+  logger.log(
+    `PIXELDRAIN ${grouped[Hoster.PIXELDRAIN].length}, GOFILE ${grouped[Hoster.GOFILE].length}, MEGA ${grouped[Hoster.MEGA].length}, VIKING ${grouped[Hoster.VIKING].length}, SEND ${grouped[Hoster.SEND].length}`,
+  );
+  return grouped;
+}
+
+export function hosterToStream(
+  urls: string[],
+  episodes: EpisodeHoster[],
+  quality: Quality,
+  providerContentId: string,
+  provider: Provider,
+  externalId: string,
+  season: string,
+): StreamInsert[] {
+  const grouped = groupUrlsByHoster(urls.flat());
+  const cursors: Record<Hoster, number> = {
+    [Hoster.PIXELDRAIN]: 0,
+    [Hoster.GOFILE]: 0,
+    [Hoster.SEND]: 0,
+    [Hoster.MEGA]: 0,
+    [Hoster.VIKING]: 0,
+  };
+  const streamResolution = toResolution(quality);
+  const resolution = `${streamResolution.width}x${streamResolution.height}`;
+  const streamRows: StreamInsert[] = [];
+
+  for (const episode of episodes) {
+    for (const hosterData of episode.data) {
+      const list = grouped[hosterData.hoster];
+      const idx = cursors[hosterData.hoster];
+      const url = list[idx];
+      if (!url) continue;
+      cursors[hosterData.hoster] = idx + 1;
+      streamRows.push({
+        id: uuidv7(),
+        providerContentId,
+        provider,
+        externalId,
+        resolution,
+        size: hosterData.size.toString(),
+        season,
+        episode: episode.ep.toString(),
+        url,
+        ttl: TTL_MS.stream,
+      });
+    }
+  }
+  return streamRows;
+}
+
 export async function getHosterDownloadUrl(url: string, config: UserConfig) {
   const hoster = getHosterFromUrl(url);
   if (hoster && config.tbKey) {
@@ -155,25 +140,18 @@ export async function getHosterDownloadUrl(url: string, config: UserConfig) {
       return getPixeldrainDownloadUrl(url);
     case Hoster.SEND:
       if (config.mfpUrl) {
-        const streamUrl = await getSendDownloadUrl(url, config);
-        return getMediaflowproxyTranscodeUrl(streamUrl, config);
+        return await getSendDownloadUrl(url, config);
       }
       return "";
     case Hoster.GOFILE:
-      return "";
     case Hoster.MEGA:
-      return "";
     case Hoster.VIKING:
       return "";
     default:
-      return url;
+      return isSafePublicUrl(url) ? url : "";
   }
 }
 
 export function isHosterUrl(url: string) {
-  const hoster = getHosterFromUrl(url);
-  if (hoster) {
-    return true;
-  }
-  return false;
+  return getHosterFromUrl(url) !== null;
 }

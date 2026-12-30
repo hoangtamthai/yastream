@@ -6,10 +6,23 @@ import {
   ManifestCatalog,
   ManifestExtra,
 } from "@stremio-addon/sdk";
-// @ts-ignore - JSON import for package.json
+import { z } from "zod";
 import pkg from "../../package.json" with { type: "json" };
 import { Provider } from "../source/provider.js";
 import { getOrigin } from "../utils/domain.js";
+import { formatError, Logger } from "../utils/logger.js";
+import { isSafePublicUrl } from "../utils/url-validation.js";
+
+const logger = new Logger("CONFIG");
+
+export type PosterProvider = "rpdb" | "erdb" | "xrdb" | "custom";
+
+const VALID_POSTER_PROVIDERS = new Set<PosterProvider>([
+  "rpdb",
+  "erdb",
+  "xrdb",
+  "custom",
+]);
 
 export interface UserConfig {
   catalogs: string[];
@@ -17,7 +30,9 @@ export interface UserConfig {
   stream: Provider[];
   nsfw: boolean;
   info: boolean;
-  poster: "rpdb" | "erdb" | "xrdb";
+  meta: boolean;
+  poster: PosterProvider;
+  posterUrl: string;
   // Secret
   tbKey: string;
   mfpUrl: string;
@@ -34,10 +49,12 @@ export enum Prefix {
   IDRAMA = "idrama",
   KISSKH = "kisskh",
   ONETOUCHTV = "onetouchtv",
+  ASIANTV = "asiantv",
+  KISSBAE = "kissbae",
   MKVDRAMA = "mkvdrama",
 }
 
-export const defaultCatalogs = [
+const defaultCatalogs = [
   `${Prefix.IDRAMA}.series.iDrama`,
   `${Prefix.IDRAMA}.series.Search`,
 
@@ -48,31 +65,159 @@ export const defaultCatalogs = [
   `${Prefix.ONETOUCHTV}.series.Korean`,
   `${Prefix.ONETOUCHTV}.series.Search`,
 
-  // `${Prefix.MKVDRAMA}.series.Korean`,
-  // `${Prefix.MKVDRAMA}.series.Search`,
+  `${Prefix.ASIANTV}.series.Korean`,
+  `${Prefix.ASIANTV}.series.Search`,
+  `${Prefix.ASIANTV}.movie.Search`,
+
+  `${Prefix.KISSBAE}.series.Korean`,
+  `${Prefix.KISSBAE}.series.Search`,
+  `${Prefix.KISSBAE}.movie.Search`,
 ];
 
 export const defaultConfig: UserConfig = {
-  catalog: [
-    Provider.KISSKH,
-    Provider.ONETOUCHTV,
-    // Provider.MKVDRAMA
-  ],
+  catalog: [Provider.KISSKH, Provider.ONETOUCHTV],
   stream: [
     Provider.KISSKH,
     Provider.ONETOUCHTV,
-    // Provider.MKVDRAMA
+    Provider.ASIANTV,
+    Provider.KISSBAE,
   ],
   catalogs: defaultCatalogs,
   nsfw: false,
   info: false,
+  meta: true,
   poster: "rpdb",
+  posterUrl: "",
   tbKey: "",
   mfpUrl: "",
   mfpPass: "",
   email: "",
   ip: "",
 };
+
+export function cloneDefaultConfig(): UserConfig {
+  return {
+    ...defaultConfig,
+    catalog: [...defaultConfig.catalog],
+    stream: [...defaultConfig.stream],
+    catalogs: [...defaultConfig.catalogs],
+  };
+}
+
+const MAX_CONFIG_BASE64_LENGTH = 8192;
+const VALID_PROVIDERS = new Set<string>(Object.values(Provider));
+
+const rawConfigSchema = z.object({
+  catalog: z.unknown().optional(),
+  stream: z.unknown().optional(),
+  catalogs: z.array(z.string().max(128)).max(100).optional().catch(undefined),
+  nsfw: z.boolean().optional().catch(undefined),
+  info: z.boolean().optional().catch(undefined),
+  meta: z.boolean().optional().catch(undefined),
+  poster: z
+    .enum(["rpdb", "erdb", "xrdb", "custom"])
+    .optional()
+    .catch(undefined),
+  posterUrl: z.string().max(2048).optional().catch(undefined),
+  tbKey: z.string().max(512).optional().catch(undefined),
+  mfpUrl: z.string().max(2048).optional().catch(undefined),
+  mfpPass: z.string().max(512).optional().catch(undefined),
+  email: z.string().max(512).optional().catch(undefined),
+});
+
+function parseProviderList(input: unknown, fallback: Provider[]): Provider[] {
+  if (!Array.isArray(input)) return [...fallback];
+  const result: Provider[] = [];
+  for (const item of input) {
+    if (typeof item !== "string") continue;
+    const normalized = item.trim().toLowerCase();
+    if (
+      VALID_PROVIDERS.has(normalized) &&
+      !result.includes(normalized as Provider)
+    ) {
+      result.push(normalized as Provider);
+    }
+  }
+  return result;
+}
+
+export function encodeConfig(config: UserConfig): string {
+  return Buffer.from(JSON.stringify(config), "utf-8").toString("base64url");
+}
+
+export function decodeConfig(configBase64: string): UserConfig {
+  try {
+    if (!configBase64 || configBase64.length > MAX_CONFIG_BASE64_LENGTH) {
+      logger.warn("Config base64 missing or exceeds max length");
+      return cloneDefaultConfig();
+    }
+
+    const normalized = configBase64.replace(/-/g, "+").replace(/_/g, "/");
+    const padLength = (4 - (normalized.length % 4)) % 4;
+    const padded = normalized + "=".repeat(padLength);
+    const decoded = Buffer.from(padded, "base64").toString("utf-8");
+    const rawParsed: unknown = JSON.parse(decoded);
+    if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+      return cloneDefaultConfig();
+    }
+
+    const parsed = rawConfigSchema.parse(rawParsed);
+    const base = cloneDefaultConfig();
+
+    let mfpUrl =
+      typeof parsed.mfpUrl === "string" ? parsed.mfpUrl.trim() : base.mfpUrl;
+    if (mfpUrl && !isSafePublicUrl(mfpUrl)) {
+      logger.warn("Ignoring unsafe mfpUrl in user config");
+      mfpUrl = "";
+    }
+
+    const config: UserConfig = {
+      ...base,
+      catalog: parseProviderList(parsed.catalog, base.catalog),
+      stream: parseProviderList(parsed.stream, base.stream),
+      catalogs: parsed.catalogs ?? base.catalogs,
+      nsfw: parsed.nsfw ?? base.nsfw,
+      info: parsed.info ?? base.info,
+      meta: parsed.meta ?? base.meta,
+      poster:
+        parsed.poster && VALID_POSTER_PROVIDERS.has(parsed.poster)
+          ? parsed.poster
+          : base.poster,
+      posterUrl:
+        typeof parsed.posterUrl === "string"
+          ? parsed.posterUrl.trim()
+          : base.posterUrl,
+      tbKey:
+        typeof parsed.tbKey === "string" ? parsed.tbKey.trim() : base.tbKey,
+      mfpUrl,
+      mfpPass:
+        typeof parsed.mfpPass === "string"
+          ? parsed.mfpPass.trim()
+          : base.mfpPass,
+      email:
+        typeof parsed.email === "string" ? parsed.email.trim() : base.email,
+      ip: "",
+    };
+
+    if (logger.isDebugEnabled()) {
+      logger.debug(
+        `Config | catalog=${config.catalog.join(",")} stream=${config.stream.join(",")} poster=${config.poster} meta=${config.meta}`,
+      );
+    }
+    return config;
+  } catch (error) {
+    logger.warn(`Invalid config base64 | ${formatError(error)}`);
+    return cloneDefaultConfig();
+  }
+}
+
+export function getMetaId(
+  config: UserConfig,
+  providerId: string,
+  imdbId?: string | null,
+) {
+  return config.meta || !imdbId ? providerId : imdbId;
+}
 
 function buildCatalogMap(catalogs: string[] = defaultCatalogs) {
   const manifestCatalogs = catalogs.map((catalogId) => {
@@ -88,15 +233,14 @@ function buildCatalogMap(catalogs: string[] = defaultCatalogs) {
       id: catalogId,
       type: type as ContentType,
       name: `[${pkg.name}] ${prefix} ${name}`,
-      extra: extra,
+      extra,
     };
     return manifestCatalog;
   });
-  const catalogMap = Object.groupBy(
+  return Object.groupBy(
     manifestCatalogs,
     (item) => (item.id.split(".")[0] || item.id) as Provider,
   );
-  return catalogMap;
 }
 
 const baseManifest: Manifest = {
@@ -113,7 +257,9 @@ const baseManifest: Manifest = {
     Prefix.IDRAMA,
     Prefix.KISSKH,
     Prefix.ONETOUCHTV,
-    // Prefix.MKVDRAMA,
+    Prefix.ASIANTV,
+    Prefix.KISSBAE,
+    Prefix.MKVDRAMA,
   ],
   types: ["movie", "series"],
   name: pkg.name,
@@ -129,26 +275,31 @@ const baseManifest: Manifest = {
 let defaultManifest: Manifest | null = null;
 export function buildManifest(config?: UserConfig) {
   if (!config && defaultManifest) return defaultManifest;
-  config = config || defaultConfig;
-  const config64 = btoa(JSON.stringify(config));
-  const manifest = { ...baseManifest };
-  manifest.resources = [...baseManifest.resources];
-  manifest.catalogs = [...baseManifest.catalogs];
-  const catalogMap = buildCatalogMap(config.catalogs);
-  if (config.catalog && config.catalog.length > 0) {
+  const resolvedConfig = config || defaultConfig;
+  const manifest: Manifest = {
+    ...baseManifest,
+    resources: [...baseManifest.resources],
+    catalogs: [...baseManifest.catalogs],
+  };
+  const catalogMap = buildCatalogMap(resolvedConfig.catalogs);
+  if (resolvedConfig.catalog && resolvedConfig.catalog.length > 0) {
     manifest.resources.push("catalog");
-    const metaResource: FullManifestResource = {
-      name: "meta",
-      types: ["movie", "series"],
-      idPrefixes: [
-        Prefix.IDRAMA,
-        Prefix.KISSKH,
-        Prefix.ONETOUCHTV,
-        // Prefix.MKVDRAMA,
-      ],
-    };
-    manifest.resources.push(metaResource);
-    config.catalog.forEach((provider) => {
+    if (resolvedConfig.meta) {
+      const metaResource: FullManifestResource = {
+        name: "meta",
+        types: ["movie", "series"],
+        idPrefixes: [
+          Prefix.IDRAMA,
+          Prefix.KISSKH,
+          Prefix.ONETOUCHTV,
+          Prefix.ASIANTV,
+          Prefix.KISSBAE,
+          Prefix.MKVDRAMA,
+        ],
+      };
+      manifest.resources.push(metaResource);
+    }
+    resolvedConfig.catalog.forEach((provider) => {
       const catalog = catalogMap[provider.toLowerCase() as Provider];
       if (catalog) {
         manifest.catalogs.push(...catalog);
@@ -156,15 +307,17 @@ export function buildManifest(config?: UserConfig) {
     });
   }
 
-  if (config.stream && config.stream.length > 0) {
+  if (resolvedConfig.stream && resolvedConfig.stream.length > 0) {
     manifest.resources.push("stream");
     manifest.resources.push("subtitles");
   }
 
-  if (config === defaultConfig) {
+  if (resolvedConfig === defaultConfig) {
     defaultManifest = structuredClone(manifest);
     return defaultManifest;
   }
-  manifest.config = [{ key: "config", type: "text", default: config64 }];
+  manifest.config = [
+    { key: "config", type: "text", default: encodeConfig(resolvedConfig) },
+  ];
   return manifest;
 }

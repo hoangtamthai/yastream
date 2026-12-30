@@ -1,39 +1,21 @@
-import {
-  bigint,
-  index,
-  integer,
-  pgTable,
-  text,
-  timestamp,
-} from "drizzle-orm/pg-core";
+import { bigint, index, integer, pgTable, text } from "drizzle-orm/pg-core";
+import { contentTypeColumn, timestamps } from "./common.js";
 import { content } from "./content.js";
 
 export const providerContent = pgTable(
   "provider_content",
   {
     id: text("id").primaryKey(),
-    contentId: text("content_id").references(() => content.id),
+    contentId: text("content_id").references(() => content.id, {
+      onDelete: "set null",
+    }),
     provider: text("provider").notNull(),
     externalId: text("external_id").notNull(),
     title: text("title").notNull(),
     year: integer("year").notNull(),
-    type: text("type", {
-      enum: ["movie", "series", "channel", "tv"],
-    }).notNull(),
+    type: contentTypeColumn(),
     image: text("image"),
-    createdAt: timestamp("created_at", {
-      withTimezone: true,
-      mode: "date",
-    })
-      .notNull()
-      .defaultNow(),
-    updatedAt: timestamp("updated_at", {
-      withTimezone: true,
-      mode: "date",
-    })
-      .notNull()
-      .defaultNow()
-      .$onUpdate(() => new Date()),
+    ...timestamps(),
     ttl: bigint("ttl", { mode: "number" }),
   },
   (table) => [
@@ -41,8 +23,13 @@ export const providerContent = pgTable(
       table.provider,
       table.externalId,
     ),
+    index("idx_provider_content_content_id").on(table.contentId),
   ],
 );
 
 export type EProviderContent = typeof providerContent.$inferSelect;
 export type EProviderContentInsert = typeof providerContent.$inferInsert;
+export type ProviderContentInsert = Omit<
+  EProviderContentInsert,
+  "createdAt" | "updatedAt"
+>;

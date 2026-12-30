@@ -1,11 +1,6 @@
-import {
-  bigint,
-  integer,
-  pgTable,
-  text,
-  timestamp,
-  unique,
-} from "drizzle-orm/pg-core";
+import { bigint, integer, pgTable, text, unique } from "drizzle-orm/pg-core";
+import { contentTypeColumn, timestamps } from "./common.js";
+
 export const content = pgTable(
   "content",
   {
@@ -14,9 +9,7 @@ export const content = pgTable(
     altTitle: text("alt_title"),
     overview: text("overview"),
     year: integer("year").notNull(),
-    type: text("type", {
-      enum: ["movie", "series", "channel", "tv"],
-    }).notNull(),
+    type: contentTypeColumn(),
     imdbId: text("imdb_id"),
     tmdbId: text("tmdb_id"),
     tvdbId: text("tvdb_id"),
@@ -24,19 +17,7 @@ export const content = pgTable(
     background: text("background"),
     logo: text("logo"),
     genres: text("genres"),
-    createdAt: timestamp("created_at", {
-      withTimezone: true,
-      mode: "date",
-    })
-      .notNull()
-      .defaultNow(),
-    updatedAt: timestamp("updated_at", {
-      withTimezone: true,
-      mode: "date",
-    })
-      .notNull()
-      .defaultNow()
-      .$onUpdate(() => new Date()),
+    ...timestamps(),
     ttl: bigint("ttl", { mode: "number" }),
   },
   (table) => [

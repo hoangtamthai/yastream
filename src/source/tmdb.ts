@@ -1,11 +1,11 @@
 import { ContentType } from "@stremio-addon/sdk";
 import { AxiosRequestConfig } from "axios";
-import { URLSearchParams } from "url";
 import { axiosGet } from "../utils/axios.js";
+import { TMDB_HOST } from "../utils/constant.js";
 import { ENV } from "../utils/env.js";
 import { handleError, TmdbError } from "../utils/error.js";
 import { cache, TTL_MS } from "../utils/cache.js";
-import { extractTitle } from "../utils/format.js";
+import { extractTitle, safeParseYear } from "../utils/format.js";
 import {
   isCandidateAllowed,
   MIN_TITLE_SIMILARITY,
@@ -13,6 +13,7 @@ import {
   titleSimilarity,
 } from "../utils/title-variants.js";
 import { matchTitle } from "../utils/fuse.js";
+import { sanitizeUrl } from "../utils/logger.js";
 import { getProxyUrl } from "../utils/proxy/proxy.js";
 import { BaseMeta, ContentDetail } from "./meta.js";
 import { Provider } from "./provider.js";
@@ -41,15 +42,15 @@ export interface TmdbTvResult {
   original_name: string;
   overview: string;
   first_air_date: string;
-  poster_path: string;
-  backdrop_path?: string;
+  poster_path: string | null;
+  backdrop_path?: string | null;
   origin_country?: string[];
   original_language?: string;
 }
 export interface TmdbTvImages {
-  backdrops: TmdbTvImage[];
-  logos: TmdbTvImage[];
-  posters: TmdbTvImage[];
+  backdrops?: TmdbTvImage[];
+  logos?: TmdbTvImage[];
+  posters?: TmdbTvImage[];
 }
 interface TmdbTvImage {
   aspect_ratio: number;
@@ -82,22 +83,67 @@ export interface TmdbMovieResult {
   original_title: string;
   overview: string;
   release_date: string;
-  poster_path: string;
-  backdrop_path?: string;
+  poster_path: string | null;
+  backdrop_path?: string | null;
   original_language?: string;
 }
 
-interface TmdbMovieSearch {
-  results: TmdbMovieResult[];
+interface TmdbSearchResponse<T> {
+  results: T[];
 }
-interface TmdbTvSearch {
-  results: TmdbTvResult[];
-}
-export const TMDB_HOST = "api.tmdb.org";
+
+const IMDB_ID_REGEX = /^tt\d+$/;
+const NUMERIC_ID_REGEX = /^\d+$/;
+
 class TMDBService extends BaseMeta {
   private apiKey: string = ENV.TMDB_API_KEY;
   private baseUrl: string = `https://${TMDB_HOST}/3`;
   private imageUrl: string = "https://image.tmdb.org";
+
+  private buildPosterUrl(path?: string | null, size = "w500"): string {
+    return path ? `${this.imageUrl}/t/p/${size}${path}` : "";
+  }
+
+  private mapTmdbRecord(
+    record: TmdbMovieImagesExternalId | TmdbTvImagesExternalId,
+    type: "movie" | "series",
+    imdbIdOverride?: string,
+  ): ContentDetail {
+    const isSeries = type === "series";
+    const title = isSeries
+      ? (record as TmdbTvResult).name
+      : (record as TmdbMovieResult).title;
+    const dateStr = isSeries
+      ? (record as TmdbTvResult).first_air_date
+      : (record as TmdbMovieResult).release_date;
+
+    const content: ContentDetail = {
+      id: imdbIdOverride ?? record.id.toString(),
+      title,
+      overview: record.overview,
+      thumbnail: this.buildPosterUrl(record.poster_path),
+      year: safeParseYear(dateStr),
+      type,
+      tmdbId: record.id,
+    };
+
+    const resolvedImdbId =
+      imdbIdOverride ?? record.external_ids?.imdb_id ?? record.imdb_id;
+    if (resolvedImdbId) content.imdbId = resolvedImdbId;
+    if (record.external_ids?.tvdb_id) {
+      content.tvdbId = record.external_ids.tvdb_id;
+    }
+
+    const { logo, background } = this.extractLogoAndBackground(record.images);
+    if (logo) content.logo = logo;
+    if (background) {
+      content.background = background;
+    } else if (record.backdrop_path) {
+      content.background = this.buildPosterUrl(record.backdrop_path);
+    }
+
+    return content;
+  }
 
   // Search
   async searchDetail(
@@ -107,51 +153,54 @@ class TMDBService extends BaseMeta {
   ): Promise<ContentDetail | null> {
     const extracted = extractTitle(search);
     const season = extracted.season || 1;
-    search = extracted.title;
-    if (season == 1) {
-      year = extracted.year || year;
-    } else {
-      year = undefined;
-    }
-    if (type === "series") {
-      return await this.searchSeriesDetail(search, year);
-    } else {
-      return await this.searchMovieDetail(search, year);
-    }
+    const query = extracted.title;
+    const searchYear = season === 1 ? extracted.year || year : undefined;
+    return this.searchTypedDetail(
+      query,
+      type === "series" ? "series" : "movie",
+      searchYear,
+    );
   }
 
-  async searchSeriesDetail(
+  private async searchTypedDetail(
     title: string,
+    type: "movie" | "series",
     year?: number,
   ): Promise<ContentDetail | null> {
     try {
-      const response = await this.getSearchSeries(title, year);
-      const titles = response.results.map((result) => {
-        const year = new Date(result.first_air_date).getFullYear();
-        const thumbnail = result.poster_path
-          ? `${this.imageUrl}/t/p/w500${result.poster_path}`
-          : "";
-        const search: ContentDetail = {
-          id: result.id.toString(),
-          title: result.name,
-          overview: result.overview,
-          thumbnail: thumbnail,
-          year: year,
-          type: "series",
-          tmdbId: result.id,
-        };
-        return search;
-      });
-      const detail = matchTitle<ContentDetail>(titles, title, year);
-      const tv = detail[0];
-      if (tv) {
-        this.logger.log(`Found | ${tv.title} ${tv.year} ${tv.imdbId || ""}`);
-        const detail = await this.getSeriesDetail(tv.id);
-        return detail;
+      const endpoint = type === "series" ? "/search/tv" : "/search/movie";
+      const matchFromSearch = async (searchYear?: number) => {
+        const params: Record<string, any> = searchYear
+          ? { query: title, year: searchYear }
+          : { query: title };
+        const response = await this._getRequest<
+          TmdbSearchResponse<TmdbMovieResult | TmdbTvResult>
+        >(endpoint, params);
+        const candidates = (response.results ?? []).map((item) =>
+          this.mapTmdbRecord(item, type),
+        );
+        if (candidates.length === 0) return null;
+        try {
+          const [matched] = matchTitle<ContentDetail>(candidates, title, year);
+          return matched ?? null;
+        } catch {
+          return null;
+        }
+      };
+
+      let matched = await matchFromSearch(year);
+      if (!matched && year !== undefined) {
+        // Retry once without strict year filter for ±1 year mismatches
+        matched = await matchFromSearch(undefined);
       }
-      return null;
-    } catch (error: any) {
-      handleError(error, this.logger, `Search series`);
+      if (!matched) return null;
+
+      this.logger.log(
+        `Found | ${matched.title} ${matched.year} ${matched.imdbId || ""}`,
+      );
+      return await this.getDetailTmdb(matched.id, type);
+    } catch (error) {
+      handleError(error, this.logger, `Search ${type}`);
       return null;
     }
   }
@@ -175,7 +224,12 @@ class TMDBService extends BaseMeta {
       options.year,
     );
     if (detail) return detail;
-    return await this.searchDetailFallback(rawTitle, type, options.country);
+    return await this.searchDetailFallback(
+      rawTitle,
+      type,
+      options.country,
+      options.year,
+    );
   }
 
   /**
@@ -188,42 +242,58 @@ class TMDBService extends BaseMeta {
     rawTitle: string,
     type: ContentType,
     country?: string | undefined,
+    year?: number | undefined,
   ): Promise<ContentDetail | null> {
-    const cacheKey = `tmdb-fallback:${type}:${country ?? ""}:${rawTitle}`;
+    const cacheKey = `tmdb-fallback:${type}:${country ?? ""}:${year ?? ""}:${rawTitle}`;
     const cached: { detail: ContentDetail | null } | null = cache.get(cacheKey);
     if (cached) return cached.detail;
-    let detail: ContentDetail | null = null;
     try {
-      detail = await this._searchDetailFallback(rawTitle, type, country);
-    } catch (error: any) {
+      const { detail, cacheable } = await this._searchDetailFallback(
+        rawTitle,
+        type,
+        country,
+        year,
+      );
+      if (cacheable) {
+        cache.set(cacheKey, { detail }, TTL_MS.content);
+      }
+      return detail;
+    } catch (error) {
       handleError(error, this.logger, `Fallback search ${rawTitle}`);
       return null; // do not cache errors
     }
-    cache.set(cacheKey, { detail }, TTL_MS.content);
-    return detail;
   }
 
   private async _searchDetailFallback(
     rawTitle: string,
     type: ContentType,
     country?: string | undefined,
-  ): Promise<ContentDetail | null> {
+    fallbackYear?: number | undefined,
+  ): Promise<{ detail: ContentDetail | null; cacheable: boolean }> {
     const kind = type === "series" ? "tv" : "movie";
     const parsed = parseCatalogTitle(rawTitle, type);
+    const parsedForFilter = {
+      year: parsed.year ?? fallbackYear,
+      season: parsed.season,
+    };
+    let hadAltTitleError = false;
     for (const variant of parsed.variants) {
       const response = await this._getRequest<{
-        results: (TmdbTvResult & TmdbMovieResult)[];
-      }>(`/search/${kind}`, { query: variant.title, include_adult: true });
+        results?: (Partial<TmdbTvResult & TmdbMovieResult> & { id: number })[];
+      }>(`/search/${kind}`, { query: variant.title, include_adult: "true" });
       const allowed = (response.results ?? []).slice(0, 8).filter((result) => {
         const date = result.first_air_date || result.release_date || "";
-        const year = parseInt(date.slice(0, 4));
+        const yearMatch = /^(\d{4})/.exec(date);
+        const candidateYear = yearMatch?.[1]
+          ? parseInt(yearMatch[1], 10)
+          : undefined;
         return isCandidateAllowed(
           {
-            year: Number.isNaN(year) ? undefined : year,
+            year: candidateYear,
             originCountry: result.origin_country,
             originalLanguage: result.original_language,
           },
-          parsed,
+          parsedForFilter,
           variant,
           kind,
           country,
@@ -239,6 +309,7 @@ class TMDBService extends BaseMeta {
           result.original_title,
         ].filter((name): name is string => !!name);
         const score = Math.max(
+          0,
           ...names.map((name) => titleSimilarity(variant.title, name)),
         );
         if (score >= MIN_TITLE_SIMILARITY && (!best || score > best.score)) {
@@ -249,6 +320,10 @@ class TMDBService extends BaseMeta {
       if (!best && !variant.weak) {
         for (const result of allowed.slice(0, 5)) {
           const altTitles = await this.getAlternativeTitles(kind, result.id);
+          if (altTitles === null) {
+            hadAltTitleError = true;
+            continue;
+          }
           const score = Math.max(
             0,
             ...altTitles.map((alt) => titleSimilarity(variant.title, alt)),
@@ -263,18 +338,17 @@ class TMDBService extends BaseMeta {
         this.logger.log(
           `Fallback found | ${rawTitle} -> ${kind} ${best.id} (${variant.title}, ${best.score})`,
         );
-        return kind === "tv"
-          ? await this.getSeriesDetail(best.id.toString())
-          : await this.getMovieDetail(best.id.toString());
+        const detail = await this.getDetailTmdb(best.id.toString(), type);
+        return { detail, cacheable: detail !== null };
       }
     }
-    return null;
+    return { detail: null, cacheable: !hadAltTitleError };
   }
 
   private async getAlternativeTitles(
     kind: "tv" | "movie",
     id: number,
-  ): Promise<string[]> {
+  ): Promise<string[] | null> {
     try {
       const data = await this._getRequest<{
         results?: { title: string }[];
@@ -284,46 +358,8 @@ class TMDBService extends BaseMeta {
         .map((alt) => alt.title)
         .filter(Boolean);
     } catch {
-      return [];
-    }
-  }
-
-  async getSearchSeries(title: string, year?: number): Promise<TmdbTvSearch> {
-    if (year) {
-      const param = { query: title, year: year };
-      return await this._getRequest(`/search/tv`, param);
-    }
-    return await this._getRequest(`/search/tv`, { query: title });
-  }
-
-  async searchMovieDetail(
-    title: string,
-    year?: number,
-  ): Promise<ContentDetail | null> {
-    try {
-      const movieResponse = await this.getSearchMovie(title, year);
-      const results = this.getMovies(movieResponse.results);
-      const movie = matchTitle(results, title, year)[0];
-      if (movie) {
-        this.logger.log(
-          `Found | ${movie.title} ${movie.year} ${movie.imdbId || ""}`,
-        );
-        const detail = await this.getMovieDetail(movie.id);
-        return detail;
-      }
-      return null;
-    } catch (error: any) {
-      handleError(error, this.logger, `Search movie`);
       return null;
     }
-  }
-
-  async getSearchMovie(title: string, year?: number): Promise<TmdbMovieSearch> {
-    if (year) {
-      const param = { query: title, year: year };
-      return await this._getRequest(`/search/movie`, param);
-    }
-    return await this._getRequest(`/search/movie`, { query: title });
   }
 
   // Find IMDB
@@ -331,60 +367,21 @@ class TMDBService extends BaseMeta {
     imdbId: string,
     type: ContentType,
   ): Promise<ContentDetail | null> {
-    if (type === "series") {
-      return await this.findSeriesDetail(imdbId);
-    } else {
-      return await this.findMovieDetail(imdbId);
-    }
-  }
-
-  async findSeriesDetail(imdbId: string): Promise<ContentDetail | null> {
+    if (!IMDB_ID_REGEX.test(imdbId)) return null;
+    const resolvedType = type === "series" ? "series" : "movie";
     try {
-      const seriesResponse: TmdbFindResponse = await this._getRequest(
-        "/find/" + imdbId,
-        {
-          external_source: "imdb_id",
-        },
+      const response: TmdbFindResponse = await this._getRequest(
+        `/find/${encodeURIComponent(imdbId)}`,
+        { external_source: "imdb_id" },
       );
-      this.logger.debug(JSON.stringify(seriesResponse));
-      const series = seriesResponse.tv_results[0];
-      if (series) {
-        const year = new Date(series.first_air_date).getFullYear();
-        return {
-          id: imdbId,
-          title: series.name,
-          overview: series.overview,
-          year: year,
-          type: "series",
-          tmdbId: series.id,
-          imdbId: imdbId,
-        };
-      }
-
-      return null;
-    } catch (error: any) {
-      handleError(error, this.logger, `Find series`);
-      return null;
-    }
-  }
-
-  async findMovieDetail(imdbId: string): Promise<ContentDetail | null> {
-    try {
-      const movieResponse: TmdbFindResponse = await this._getRequest(
-        "/find/" + imdbId,
-        {
-          external_source: "imdb_id",
-        },
-      );
-      const movie = movieResponse.movie_results?.[0];
-
-      if (movie) {
-        return this.toDetail(movie);
-      }
-
-      return null;
-    } catch (error: any) {
-      handleError(error, this.logger, `Find movie`);
+      const record =
+        resolvedType === "series"
+          ? response.tv_results?.[0]
+          : response.movie_results?.[0];
+      if (!record) return null;
+      return this.mapTmdbRecord(record, resolvedType, imdbId);
+    } catch (error) {
+      handleError(error, this.logger, `Find ${resolvedType}`);
       return null;
     }
   }
@@ -394,134 +391,42 @@ class TMDBService extends BaseMeta {
     tmdbId: string,
     type: ContentType,
   ): Promise<ContentDetail | null> {
-    if (type === "series") {
-      return await this.getSeriesDetail(tmdbId);
-    } else {
-      return await this.getMovieDetail(tmdbId);
-    }
-  }
-
-  getMovies(movies: TmdbMovieResult[]) {
-    return movies.map((movie) => {
-      return this.toDetail(movie);
-    });
-  }
-
-  toDetail(movie: TmdbMovieResult): ContentDetail {
-    const year = new Date(movie.release_date).getFullYear();
-    const thumbnail = `${this.imageUrl}/t/p/w500${movie.poster_path}`;
-    const background = movie.backdrop_path
-      ? `${this.imageUrl}/t/p/w500${movie.backdrop_path}`
-      : undefined;
-    const content: ContentDetail = {
-      id: movie.id.toString(),
-      title: movie.title,
-      overview: movie.overview,
-      thumbnail: thumbnail,
-      year: year,
-      type: "movie",
-      tmdbId: movie.id,
-    };
-    if (background) content.background = background;
-    if (movie.imdb_id) content.imdbId = movie.imdb_id;
-    return content;
-  }
-
-  async getMovieDetail(tmdbId: string): Promise<ContentDetail | null> {
+    if (!NUMERIC_ID_REGEX.test(tmdbId)) return null;
+    const resolvedType = type === "series" ? "series" : "movie";
     this.logger.debug(`ID ${tmdbId}`);
     try {
-      const movie = await this.getMovieDetailImageExternalId(tmdbId);
-      if (!movie) return null;
-      const images = movie.images;
-      const externalId = movie.external_ids;
-      const year = new Date(movie.release_date).getFullYear();
-      const thumbnail = `${this.imageUrl}/t/p/w500${movie.poster_path}`;
-      const content: ContentDetail = {
-        id: movie.id.toString(),
-        title: movie.title,
-        overview: movie.overview,
-        thumbnail: thumbnail,
-        year: year,
-        type: "movie",
-        tmdbId: movie.id,
-      };
-      if (movie.imdb_id) content.imdbId = movie.imdb_id;
-      if (externalId?.imdb_id) content.imdbId = externalId.imdb_id;
-      if (externalId?.tvdb_id) content.tvdbId = externalId.tvdb_id;
-      const { logo, background } = this.extractLogoAndBackground(images);
-      if (logo) content.logo = logo;
-      if (background) content.background = background;
-      return content;
-    } catch (error: any) {
-      handleError(error, this.logger, `Get movie details error`);
+      const path =
+        resolvedType === "series"
+          ? `/tv/${encodeURIComponent(tmdbId)}`
+          : `/movie/${encodeURIComponent(tmdbId)}`;
+      const record = await this._getRequest<
+        TmdbMovieImagesExternalId | TmdbTvImagesExternalId
+      >(`${path}?append_to_response=images,external_ids`);
+      if (!record) return null;
+      return this.mapTmdbRecord(record, resolvedType);
+    } catch (error) {
+      handleError(error, this.logger, `Get ${resolvedType} details error`);
       return null;
     }
-  }
-
-  async getSeriesDetail(tmdbId: string): Promise<ContentDetail | null> {
-    this.logger.debug(`ID ${tmdbId}`);
-    try {
-      const series = await this.getTvDetailImageExternalId(tmdbId);
-      if (!series) return null;
-      const images = series.images;
-      const externalId = series.external_ids;
-      const year = new Date(series.first_air_date).getFullYear();
-      const thumbnail = `${this.imageUrl}/t/p/w500${series.poster_path}`;
-      const content: ContentDetail = {
-        id: series.id.toString(),
-        title: series.name,
-        overview: series.overview,
-        year: year,
-        type: "series",
-        tmdbId: series.id,
-        thumbnail: thumbnail,
-      };
-      if (externalId?.imdb_id) content.imdbId = externalId.imdb_id;
-      if (externalId?.tvdb_id) content.tvdbId = externalId.tvdb_id;
-      const { logo, background } = this.extractLogoAndBackground(images);
-      if (logo) content.logo = logo;
-      if (background) content.background = background;
-      return content;
-    } catch (error: any) {
-      handleError(error, this.logger, `Get series details error`);
-      return null;
-    }
-  }
-
-  // Combined request
-  async getTvDetailImageExternalId(
-    id: string,
-  ): Promise<TmdbTvImagesExternalId> {
-    return await this._getRequest<TmdbTvImagesExternalId>(
-      `/tv/${id}?append_to_response=images,external_ids`,
-    );
-  }
-
-  async getMovieDetailImageExternalId(
-    id: string,
-  ): Promise<TmdbMovieImagesExternalId> {
-    return await this._getRequest<TmdbMovieImagesExternalId>(
-      `/movie/${id}?append_to_response=images,external_ids`,
-    );
   }
 
   extractLogoAndBackground(images?: TmdbTvImages) {
     if (!images) return { logo: "", background: "" };
+    const logos = images.logos ?? [];
+    const backdrops = images.backdrops ?? [];
     const logoPath =
-      images.logos.find((logo: any) => logo.iso_639_1 === "en")?.file_path ||
-      images.logos[0]?.file_path ||
+      logos.find((logo) => logo.iso_639_1 === "en")?.file_path ||
+      logos[0]?.file_path ||
       "";
     const backdropPath =
-      images.backdrops.find((logo: any) => logo.iso_639_1 === "en")
-        ?.file_path ||
-      images.backdrops[0]?.file_path ||
+      backdrops.find((b) => b.iso_639_1 === "en")?.file_path ||
+      backdrops[0]?.file_path ||
       "";
 
-    const logo = logoPath ? `${this.imageUrl}/t/p/w500${logoPath}` : "";
-    const background = backdropPath
-      ? `${this.imageUrl}/t/p/original${backdropPath}`
-      : "";
-    return { logo, background };
+    return {
+      logo: this.buildPosterUrl(logoPath, "w500"),
+      background: this.buildPosterUrl(backdropPath, "original"),
+    };
   }
 
   // Request with auth
@@ -529,25 +434,23 @@ class TMDBService extends BaseMeta {
     endpoint: string,
     params: Record<string, any> = {},
   ): Promise<T> {
-    const queryParams = new URLSearchParams({
-      ...params,
-    });
+    const queryParams = new URLSearchParams(params);
     let url = `${this.baseUrl}${endpoint}`;
     if (queryParams.size > 0) {
-      url += `?${queryParams}`;
+      url += `${url.includes("?") ? "&" : "?"}${queryParams}`;
     }
     url = getProxyUrl(url);
     const config: AxiosRequestConfig = {
       headers: {
         "User-Agent": ENV.USER_AGENT,
-        Authorization: "Bearer " + this.apiKey,
+        Authorization: `Bearer ${this.apiKey}`,
         "Content-Type": "application/json",
       },
     };
-    this.logger.log(`GET | ${url}`);
-    const data = await axiosGet<T>(`${url}`, config);
+    this.logger.log(`GET | ${sanitizeUrl(url)}`);
+    const data = await axiosGet<T>(url, config);
     if (!data) {
-      throw new TmdbError(`[TMDB  ] Not found data ${url}`);
+      throw new TmdbError(`Not found data ${sanitizeUrl(url)}`);
     }
     return data;
   }

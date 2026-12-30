@@ -1,30 +1,45 @@
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { handleError } from "../../utils/error.js";
-import { Logger } from "../../utils/logger.js";
-import { db } from "../drizzle.js";
+import { primaryDb } from "../drizzle.js";
 import { EOuoInsert, ouo } from "../schema/ouo.js";
+import {
+  buildExcludedSet,
+  chunkArray,
+  dbLogger,
+  dedupeByKey,
+} from "./helpers.js";
 
-const logger = new Logger("DB");
+const BATCH_SIZE = 500;
+
 export async function upsertOuos(ouos: EOuoInsert[]) {
-  if (!db) return;
+  if (!primaryDb || ouos.length === 0) return;
+  const deduped = dedupeByKey(ouos, (o) => o.id);
   try {
-    await db
-      .insert(ouo)
-      .values(ouos)
-      .onConflictDoUpdate({
-        target: ouo.id,
-        set: {
-          originalUrl: sql.raw(`excluded.${ouo.originalUrl.name}`),
-          redirectedUrl: sql.raw(`excluded.${ouo.redirectedUrl.name}`),
-        },
-      });
+    for (const batch of chunkArray(deduped, BATCH_SIZE)) {
+      await primaryDb
+        .insert(ouo)
+        .values(batch)
+        .onConflictDoUpdate({
+          target: ouo.id,
+          set: buildExcludedSet({
+            originalUrl: ouo.originalUrl,
+            redirectedUrl: ouo.redirectedUrl,
+            password: ouo.password,
+          }),
+        });
+    }
   } catch (e) {
-    handleError(e, logger, `Failed to upsert ouo`);
+    handleError(e, dbLogger, `Failed to upsert ouo`);
+    throw e;
   }
 }
 
 export async function getOuo(id: string) {
-  if (!db) return;
-  const [row] = await db.select().from(ouo).where(eq(ouo.id, id)).limit(1);
+  if (!primaryDb || !id) return;
+  const [row] = await primaryDb
+    .select()
+    .from(ouo)
+    .where(eq(ouo.id, id))
+    .limit(1);
   return row;
 }

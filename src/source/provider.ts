@@ -6,17 +6,18 @@ import {
   Stream,
   Subtitle,
 } from "@stremio-addon/sdk";
-import { Prefix, UserConfig } from "../lib/manifest.js";
+import type { Prefix, UserConfig } from "../lib/manifest.js";
 import { ENV } from "../utils/env.js";
 import { Logger } from "../utils/logger.js";
-import { ContentDetail } from "./meta.js";
+import type { ContentDetail } from "./meta.js";
 
 export enum Provider {
   KISSKH = "kisskh",
   IDRAMA = "idrama",
   KKPHIM = "kkphim",
-  OPHIM = "ophim",
   ONETOUCHTV = "onetouchtv",
+  ASIANTV = "asiantv",
+  KISSBAE = "kissbae",
   MKVDRAMA = "mkvdrama",
   TMDB = "tmdb",
   TVDB = "tvdb",
@@ -26,9 +27,9 @@ export abstract class BaseProvider {
   abstract baseUrl: string;
   protected headers: Record<string, string> = {
     "User-Agent": ENV.USER_AGENT,
-    Accept: "aplication/json",
+    Accept: "application/json",
     "Accept-Language": "en-US,en;q=0.5",
-    "Accept-Encoding": "gzip, deflate",
+    "Accept-Encoding": "gzip, deflate, br, zstd",
     Connection: "keep-alive",
     "Upgrade-Insecure-Requests": "1",
   };
@@ -65,15 +66,33 @@ export abstract class BaseProvider {
     config: UserConfig,
   ): Promise<Stream[]>;
 
-  abstract getSubtitles(content: ContentDetail): Promise<Subtitle[]>;
+  async getSubtitles(_content: ContentDetail): Promise<Subtitle[]> {
+    return [];
+  }
 
   /**
-   * @param pageSize total items get from all urls called
-   * @param skip how much to skip
-   * @param urlNum number of urls that get called
-   * @returns page from 1
+   * Resolve an image path relative to `this.baseUrl`, rejecting unsafe schemes.
    */
-  getPage(pageSize: number, skip?: number, urlNum: number = 1) {
-    return skip ? Math.ceil(skip / Math.ceil(pageSize / urlNum)) + 1 : 1;
+  public imageUrl(path: string): string {
+    if (!path) return "";
+    try {
+      const parsed = new URL(path, this.baseUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return "";
+      }
+      return parsed.toString();
+    } catch {
+      return "";
+    }
+  }
+
+  /**
+   * @param pageSize total items returned per page across all urls called
+   * @param skip how many items to skip
+   * @returns 1-based page number
+   */
+  getPage(pageSize: number, skip?: number): number {
+    if (!skip || skip <= 0) return 1;
+    return Math.floor(skip / Math.max(pageSize, 1)) + 1;
   }
 }
