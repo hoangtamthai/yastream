@@ -575,23 +575,55 @@ function setupUpstreamFixtures() {
       url.includes("anikototv.bz/filter") ||
       url.includes("anikototv.bz/search")
     ) {
-      const cardTitle = url.includes("Squid") ? "Squid Game" : "Naruto";
-      const cardSlug = url.includes("Squid")
-        ? "squid-game-anime"
-        : "naruto-eybxz";
+      if (url.includes("Squid")) {
+        return `
+          <div class="ani items">
+            <div class="item">
+              <div class="inner">
+                <div class="ani poster">
+                  <a href="https://anikototv.bz/watch/squid-game-anime/ep-1">
+                    <img src="https://cdn.anipixcdn.co/thumbnail/squid.jpg" alt="Squid Game">
+                    <div class="meta"><div class="inner"><div class="right">TV</div></div></div>
+                  </a>
+                </div>
+                <div class="info">
+                  <div class="b1">
+                    <a class="name d-title" href="https://anikototv.bz/watch/squid-game-anime/ep-1" data-jp="Squid Game">Squid Game</a>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="item">
+              <div class="inner">
+                <div class="ani poster">
+                  <a href="https://anikototv.bz/watch/squid-game-season-2/ep-1">
+                    <img src="https://cdn.anipixcdn.co/thumbnail/squid2.jpg" alt="Squid Game Season 2">
+                    <div class="meta"><div class="inner"><div class="right">TV</div></div></div>
+                  </a>
+                </div>
+                <div class="info">
+                  <div class="b1">
+                    <a class="name d-title" href="https://anikototv.bz/watch/squid-game-season-2/ep-1" data-jp="Squid Game 2nd Season">Squid Game Season 2</a>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
       return `
         <div class="ani items">
           <div class="item">
             <div class="inner">
               <div class="ani poster">
-                <a href="https://anikototv.bz/watch/${cardSlug}/ep-1">
-                  <img src="https://cdn.anipixcdn.co/thumbnail/naruto.jpg" alt="${cardTitle}">
+                <a href="https://anikototv.bz/watch/naruto-eybxz/ep-1">
+                  <img src="https://cdn.anipixcdn.co/thumbnail/naruto.jpg" alt="Naruto">
                   <div class="meta"><div class="inner"><div class="right">TV</div></div></div>
                 </a>
               </div>
               <div class="info">
                 <div class="b1">
-                  <a class="name d-title" href="https://anikototv.bz/watch/${cardSlug}/ep-1" data-jp="${cardTitle}">${cardTitle}</a>
+                  <a class="name d-title" href="https://anikototv.bz/watch/naruto-eybxz/ep-1" data-jp="Naruto">Naruto</a>
                 </div>
               </div>
             </div>
@@ -600,13 +632,20 @@ function setupUpstreamFixtures() {
       `;
     }
     if (url.includes("anikototv.bz/watch/")) {
+      const isSquidS2 = url.includes("squid-game-season-2");
       const isSquid = url.includes("squid-game-anime");
+      const animeId = isSquidS2 ? "959" : "958";
+      const pageTitle = isSquidS2
+        ? "Squid Game Season 2"
+        : isSquid
+          ? "Squid Game"
+          : "Naruto";
       return `
         <html>
           <head><meta property="og:image" content="https://cdn.anipixcdn.co/thumbnail/naruto.jpg"></head>
           <body>
-            <div data-anime-id="958"></div>
-            <h1 class="title" data-jp="${isSquid ? "Squid Game" : "Naruto"}">${isSquid ? "Squid Game" : "Naruto"}</h1>
+            <div data-anime-id="${animeId}"></div>
+            <h1 class="title" data-jp="${pageTitle}">${pageTitle}</h1>
             <div class="bmeta"><div class="meta">
               <div>Type: TV</div>
               <div>Premiered: FALL 2002</div>
@@ -624,6 +663,22 @@ function setupUpstreamFixtures() {
         result: `<a href="#" data-num="1" data-ids="ep1-ids" data-sub="1" data-dub="1" data-timestamp="1729197616" data-mal="20">1</a>`,
       };
     }
+    if (url.includes("anikototv.bz/ajax/episode/list/959")) {
+      return {
+        result: `<a href="#" data-num="1" data-ids="s2-ep1-ids" data-sub="1" data-dub="0" data-timestamp="1729197616" data-mal="21">1</a>`,
+      };
+    }
+    if (url.includes("anikototv.bz/ajax/server/list?servers=s2-ep1-ids")) {
+      return {
+        result: `
+          <div class="servers">
+            <div class="type" data-type="sub">
+              <ul><li data-sv-id="e54" data-link-id="s2-sub-link-1">Vidstream-2</li></ul>
+            </div>
+          </div>
+        `,
+      };
+    }
     if (url.includes("anikototv.bz/ajax/server/list")) {
       return {
         result: `
@@ -636,6 +691,14 @@ function setupUpstreamFixtures() {
             </div>
           </div>
         `,
+      };
+    }
+    if (url.includes("anikototv.bz/ajax/server?get=s2-sub-link-1")) {
+      return {
+        status: 200,
+        result: {
+          url: "https://megaplay.buzz/stream/s-2/22352/sub",
+        },
       };
     }
     if (url.includes("anikototv.bz/ajax/server?get=sub-link-1")) {
@@ -679,6 +742,12 @@ function setupUpstreamFixtures() {
     .spyOn(globalThis, "fetch")
     .mockImplementation(async (input: Parameters<typeof fetch>[0]) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("megaplay.buzz/stream/s-2/22352/")) {
+        return new Response(
+          `<html><div id="megaplay-player" data-id="204103"></div><script src="https://megaplay.buzz/lib/newclient.min.js"></script></html>`,
+          { status: 200 },
+        );
+      }
       if (url.includes("megaplay.buzz/stream/s-2/12352/")) {
         return new Response(
           `<html><div id="megaplay-player" data-id="104103"></div><script src="https://megaplay.buzz/lib/newclient.min.js"></script></html>`,
@@ -693,6 +762,19 @@ function setupUpstreamFixtures() {
           JSON.stringify({
             fallback: "wlzr8.lootbeforehomework.site",
             failed: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("megaplay.buzz/stream/getSources?id=204103")) {
+        return new Response(
+          JSON.stringify({
+            tracks: [],
+            enc: encryptMockMegaPlay(
+              JSON.stringify({
+                file: `https://fetch1.nexabloom.top/anime/${ANIKOTO_HASH_A}/${ANIKOTO_HASH_B}/s2/master.m3u8`,
+              }),
+            ),
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -713,6 +795,18 @@ function setupUpstreamFixtures() {
             ),
           }),
           { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/s2/master.m3u8")) {
+        return new Response(
+          `#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=864463,RESOLUTION=1056x800\nindex-f1-v1-a1.m3u8\n`,
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/s2/index-f1-v1-a1.m3u8")) {
+        return new Response(
+          `#EXTM3U\n#EXTINF:3.921,\nhttps://nekotube.cc/s2-seg-1.webp\n`,
+          { status: 200 },
         );
       }
       if (url === ANIKOTO_MASTER_URL) {
@@ -1171,6 +1265,28 @@ describe("Stremio Addon E2E — All Providers", () => {
       );
       expect(fromImdb.status).toBe(200);
       expect(fromImdb.body.streams[0].url).toBe(ANIKOTO_VARIANT_URL);
+
+      // Season 2 must resolve to the Season 2 entry, not Season 1
+      const fromImdbS2 = await stremioJson(
+        `/${enc}/stream/series/tt10919420:2:1.json`,
+      );
+      expect(fromImdbS2.status).toBe(200);
+      expect(fromImdbS2.body.streams[0].url).toBe(
+        `https://fetch1.nexabloom.top/anime/${ANIKOTO_HASH_A}/${ANIKOTO_HASH_B}/s2/index-f1-v1-a1.m3u8`,
+      );
+
+      // meta: false maps TMDB-matched catalog entries to IMDb IDs
+      const encNoMeta = makeEncodedConfig({
+        catalog: [Provider.ANIKOTO],
+        stream: [Provider.ANIKOTO],
+        meta: false,
+        info: false,
+      });
+      const searchNoMeta = await stremioJson(
+        `/${encNoMeta}/catalog/series/anikoto.series.Search/search=Squid.json`,
+      );
+      expect(searchNoMeta.status).toBe(200);
+      expect(searchNoMeta.body.metas[0].id).toBe("tt10919420");
     });
   });
 

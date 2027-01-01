@@ -10,26 +10,32 @@ import {
 import * as cheerio from "cheerio";
 import {
   createDecipheriv,
+  createHash,
   createHmac,
-  randomBytes,
   timingSafeEqual,
 } from "node:crypto";
+import { token_sort_ratio } from "fuzzball";
 import { upsertProviderContent } from "../db/queries.js";
 import { Prefix, UserConfig } from "../lib/manifest.js";
+import ProviderService from "../service/provider/provider-service.js";
 import { axiosGet } from "../utils/axios.js";
 import { cache, TTL_MS } from "../utils/cache.js";
-import { createSingleflight } from "../utils/concurrency.js";
+import {
+  createSingleflight,
+  mapWithConcurrency,
+} from "../utils/concurrency.js";
 import { ANIKOTO_ORIGIN, MEGAPLAY_ORIGIN } from "../utils/constant.js";
 import { getOrigin } from "../utils/domain.js";
 import { ENV } from "../utils/env.js";
 import { handleError } from "../utils/error.js";
-import { extractTitle, formatStreamTitle } from "../utils/format.js";
+import { extractTitle, formatStreamTitle, normalize } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
 import { probeStreamInfo } from "../utils/info.js";
 import { findCountryCodes, iso639FromCountryCode } from "../utils/language.js";
 import { isSafePublicUrl } from "../utils/url-validation.js";
 import { ContentDetail } from "./meta.js";
 import { BaseProvider } from "./provider.js";
+import { tmdb } from "./tmdb.js";
 
 const MEGAPLAY_MEDIA_REFERER = `${MEGAPLAY_ORIGIN}/`;
 const MEGAPLAY_FALLBACK_ROUTE = "stream/getSources";
@@ -38,12 +44,16 @@ const MEGAPLAY_POOL_PATH = /^\/anime\/[0-9a-f]{32}\/[0-9a-f]{32}\//i;
 const PAGE_SIZE = 30;
 const MAX_SUBTITLE_BYTES = 2 * 1024 * 1024;
 const MAX_SUBTITLE_REDIRECTS = 2;
+const MAX_MEGAPLAY_REDIRECTS = 3;
 
 const MEGAPLAY_ENC_KEY = Buffer.alloc(32);
 MEGAPLAY_ENC_KEY.write("i?LMTAx0Q6,:}50U");
 const MEGAPLAY_ENC_IV = Buffer.from("W0;27ToaUpl_P%'c");
 
-const ANIKOTO_SUBTITLE_SECRET = randomBytes(32);
+const ANIKOTO_SUBTITLE_SECRET = createHash("sha256")
+  .update("yastream:anikoto:subtitle:v1:")
+  .update(ENV.DEBUG_KEY || ENV.TMDB_API_KEY)
+  .digest();
 
 const ANIKOTO_SORT: Record<string, string> = {
   Latest: "latest-updated",
@@ -690,6 +700,196 @@ export function parseAnikotoServerLink(
   return pick($(group).find("li[data-link-id]"));
 }
 
+const ROMAN_SEASONS: Record<number, string> = {
+  2: "ii",
+  3: "iii",
+  4: "iv",
+  5: "v",
+  6: "vi",
+  7: "vii",
+  8: "viii",
+  9: "ix",
+  10: "x",
+};
+
+const SPECIAL_LABEL_RE =
+  /\b(specials?|ova|ona|mini anime|recap|teaser|pv|picture drama|prologue)\b/i;
+
+function extractNormalizedSeasonNumber(normalized: string): number | undefined {
+  const match =
+    /(?:^|\s)season\s+(\d+)(?:\s|$)/.exec(normalized) ??
+    /(?:^|\s)(\d+)\s+season(?:\s|$)/.exec(normalized);
+  if (!match?.[1]) return undefined;
+  const parsed = parseInt(match[1], 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * Select the best matching Anikoto card for a title and optional season.
+ * Handles explicit Season 2+ naming (`Season 2`, `2nd Season`, `Season 2: Subtitle`,
+ * Roman numerals like `II`/`III`) without falling back to Season 1.
+ */
+export function matchAnikotoCard(
+  cards: readonly AnikotoCard[],
+  title: string,
+  year?: number,
+  season?: number,
+  altTitle?: string,
+): AnikotoCard | null {
+  if (cards.length === 0) return null;
+
+  const extracted = extractTitle(title);
+  const effectiveSeason = season ?? extracted.season;
+  const rawBases = [
+    extracted.title,
+    ...(altTitle ? [extractTitle(altTitle).title] : []),
+  ];
+  const normalizedBases = Array.from(
+    new Set(rawBases.map((value) => normalize(value)).filter(Boolean)),
+  );
+  if (normalizedBases.length === 0) return null;
+
+  const queryWantsSpecial = normalizedBases.some((base) =>
+    SPECIAL_LABEL_RE.test(base),
+  );
+
+  if (effectiveSeason && effectiveSeason > 1) {
+    const roman = ROMAN_SEASONS[effectiveSeason];
+    const seasonMarkerRe = new RegExp(
+      `(?:^|\\s)(?:season\\s+${effectiveSeason}|${effectiveSeason}\\s+season)(?:\\s|$)`,
+    );
+
+    let best: {
+      card: AnikotoCard;
+      isSpecial: boolean;
+      tier: number;
+      score: number;
+      extraLen: number;
+    } | null = null;
+
+    const consider = (
+      card: AnikotoCard,
+      norm: string,
+      tier: number,
+      score: number,
+      baseLen: number,
+    ) => {
+      const isSpecial = !queryWantsSpecial && SPECIAL_LABEL_RE.test(norm);
+      const extraLen = Math.max(0, norm.length - baseLen);
+      if (
+        !best ||
+        Number(isSpecial) < Number(best.isSpecial) ||
+        (isSpecial === best.isSpecial &&
+          (tier < best.tier ||
+            (tier === best.tier &&
+              (score > best.score ||
+                (score === best.score && extraLen < best.extraLen)))))
+      ) {
+        best = { card, isSpecial, tier, score, extraLen };
+      }
+    };
+
+    for (const card of cards) {
+      const cardTitles = [
+        card.title,
+        ...(card.altTitle && card.altTitle !== card.title
+          ? [card.altTitle]
+          : []),
+      ];
+
+      for (const cardTitle of cardTitles) {
+        const norm = normalize(cardTitle);
+        if (!norm) continue;
+        const explicitSeason = extractNormalizedSeasonNumber(norm);
+        if (explicitSeason !== undefined && explicitSeason !== effectiveSeason) {
+          continue;
+        }
+
+        for (const base of normalizedBases) {
+          const exactPatterns = [
+            `${base} season ${effectiveSeason}`,
+            `${base} ${effectiveSeason} season`,
+            `${base} ${effectiveSeason}`,
+            ...(roman ? [`${base} ${roman}`] : []),
+          ];
+          if (exactPatterns.includes(norm)) {
+            consider(card, norm, 1, 100, base.length);
+            continue;
+          }
+
+          const prefixPatterns = [
+            `${base} season ${effectiveSeason} `,
+            `${base} ${effectiveSeason} season `,
+            ...(roman ? [`${base} ${roman} `] : []),
+          ];
+          if (prefixPatterns.some((prefix) => norm.startsWith(prefix))) {
+            consider(card, norm, 2, 100, base.length);
+            continue;
+          }
+
+          if (seasonMarkerRe.test(norm)) {
+            const stripped = norm
+              .replace(seasonMarkerRe, " ")
+              .replace(/\s+/g, " ")
+              .trim();
+            const tokenScore = token_sort_ratio(base, stripped);
+            if (tokenScore >= ENV.MIN_MATCHING_SCORE) {
+              consider(card, norm, 3, tokenScore, base.length);
+            }
+          }
+        }
+      }
+    }
+
+    return best ? (best as { card: AnikotoCard }).card : null;
+  }
+
+  const seasonOneCards = cards.filter((card) => {
+    const titleSeason = extractNormalizedSeasonNumber(normalize(card.title));
+    if (titleSeason !== undefined && titleSeason > 1) return false;
+    if (card.altTitle) {
+      const altSeason = extractNormalizedSeasonNumber(normalize(card.altTitle));
+      if (altSeason !== undefined && altSeason > 1) return false;
+    }
+    return true;
+  });
+
+  const pool = seasonOneCards.length > 0 ? seasonOneCards : cards;
+  const candidates: Array<{ title: string; card: AnikotoCard }> = [];
+  for (const card of pool) {
+    candidates.push({ title: card.title, card });
+    if (card.altTitle && card.altTitle !== card.title) {
+      candidates.push({ title: card.altTitle, card });
+    }
+  }
+
+  try {
+    const matched = matchTitle(candidates, title, year, undefined, altTitle);
+    return matched[0]?.card ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Select the requested episode by exact number, allowing a 1-based offset
+ * fallback only for single-episode entries or split-cour pages whose numbering
+ * starts above 1 (e.g. episodes 13..24).
+ */
+export function selectAnikotoEpisode(
+  episodes: readonly AnikotoEpisode[],
+  episode: number,
+): AnikotoEpisode | undefined {
+  if (episodes.length === 0 || episode < 1) return undefined;
+  const exact = episodes.find((item) => item.number === episode);
+  if (exact) return exact;
+  if (episode === 1 && episodes.length === 1) return episodes[0];
+  if (episodes[0]!.number > 1 && episode <= episodes.length) {
+    return episodes[episode - 1];
+  }
+  return undefined;
+}
+
 /** A signed URL that lets the addon proxy a Referer-protected subtitle. */
 export function createAnikotoSubtitleUrl(upstream: string): string {
   const payload = Buffer.from(upstream, "utf8").toString("base64url");
@@ -809,40 +1009,43 @@ export class AnikotoScraper extends BaseProvider {
 
   async searchCatalog(
     args: CatalogHandlerArgs,
-    _config: UserConfig,
+    config: UserConfig,
   ): Promise<MetaPreview[]> {
     const search = args.extra.search?.trim();
     if (!search) return [];
     const type = args.type;
     const page = this.getPage(this.pageSize, args.extra.skip);
-    const cacheKey = `anikoto:search:${type}:${page}:${search.toLowerCase()}`;
-    const cached: MetaPreview[] | null = cache.get(cacheKey);
-    if (cached) return cached;
+    const cacheKey = `anikoto:cards:search:${type}:${page}:${search.toLowerCase()}`;
 
     try {
-      this.logger.log(`Search | ${search}`);
-      const params = new URLSearchParams({
-        keyword: search,
-        page: page.toString(),
-      });
-      const url = `${this.baseUrl}/search?${params.toString()}`;
-      const html = await this.getHtml(url);
-      if (!html) return [];
+      let cards: AnikotoCard[] | null = cache.get(cacheKey);
+      if (!cards) {
+        this.logger.log(`Search | ${search}`);
+        const params = new URLSearchParams({
+          keyword: search,
+          page: page.toString(),
+        });
+        const url = `${this.baseUrl}/search?${params.toString()}`;
+        const html = await this.getHtml(url);
+        if (!html) return [];
 
-      const $ = cheerio.load(html);
-      const main = $(".ani.items").first();
-      const cards = filterCardsByType(
-        parseAnikotoCards(
-          main.length > 0 ? (main.html() ?? "") : html,
-          this.baseUrl,
-        ),
-        type,
-      ).slice(0, this.pageSize);
-      const metas = cards.map((card) => this.toPreview(card, type));
-      if (metas.length > 0) {
-        cache.set(cacheKey, metas, 30 * 60 * 1000);
+        const $ = cheerio.load(html);
+        const main = $(".ani.items").first();
+        cards = filterCardsByType(
+          parseAnikotoCards(
+            main.length > 0 ? (main.html() ?? "") : html,
+            this.baseUrl,
+          ),
+          type,
+        ).slice(0, this.pageSize);
+        if (cards.length > 0) {
+          cache.set(cacheKey, cards, 30 * 60 * 1000);
+        }
       }
-      return metas;
+
+      return await mapWithConcurrency(cards, 5, (card) =>
+        this.toPreview(card, type, config, false),
+      );
     } catch (error) {
       handleError(error, this.logger, `Search failed (${search})`);
       return [];
@@ -851,41 +1054,44 @@ export class AnikotoScraper extends BaseProvider {
 
   async getCatalog(
     args: CatalogHandlerArgs,
-    _config: UserConfig,
+    config: UserConfig,
   ): Promise<MetaPreview[]> {
     const { id, type } = args;
     const page = this.getPage(this.pageSize, args.extra.skip);
-    const cacheKey = `anikoto:catalog:${id}:${type}:${page}`;
-    const cached: MetaPreview[] | null = cache.get(cacheKey);
-    if (cached) return cached;
+    const cacheKey = `anikoto:cards:catalog:${id}:${type}:${page}`;
 
     try {
-      const [, , name] = id.split(".");
-      const sort = ANIKOTO_SORT[name ?? ""] ?? "latest-updated";
-      const params = new URLSearchParams({
-        page: page.toString(),
-        sort,
-      });
-      if (type === "movie") params.append("term_type[]", "Movie");
-      const url = `${this.baseUrl}/filter?${params.toString()}`;
-      this.logger.log(`Catalog | ${url}`);
-      const html = await this.getHtml(url);
-      if (!html) return [];
+      let cards: AnikotoCard[] | null = cache.get(cacheKey);
+      if (!cards) {
+        const [, , name] = id.split(".");
+        const sort = ANIKOTO_SORT[name ?? ""] ?? "latest-updated";
+        const params = new URLSearchParams({
+          page: page.toString(),
+          sort,
+        });
+        if (type === "movie") params.append("term_type[]", "Movie");
+        const url = `${this.baseUrl}/filter?${params.toString()}`;
+        this.logger.log(`Catalog | ${url}`);
+        const html = await this.getHtml(url);
+        if (!html) return [];
 
-      const $ = cheerio.load(html);
-      const main = $(".ani.items").first();
-      const cards = filterCardsByType(
-        parseAnikotoCards(
-          main.length > 0 ? (main.html() ?? "") : html,
-          this.baseUrl,
-        ),
-        type,
-      ).slice(0, this.pageSize);
-      const metas = cards.map((card) => this.toPreview(card, type));
-      if (metas.length > 0) {
-        cache.set(cacheKey, metas, 60 * 60 * 1000);
+        const $ = cheerio.load(html);
+        const main = $(".ani.items").first();
+        cards = filterCardsByType(
+          parseAnikotoCards(
+            main.length > 0 ? (main.html() ?? "") : html,
+            this.baseUrl,
+          ),
+          type,
+        ).slice(0, this.pageSize);
+        if (cards.length > 0) {
+          cache.set(cacheKey, cards, 60 * 60 * 1000);
+        }
       }
-      return metas;
+
+      return await mapWithConcurrency(cards, 5, (card) =>
+        this.toPreview(card, type, config, true),
+      );
     } catch (error) {
       handleError(error, this.logger, `Catalog failed (${id})`);
       return [];
@@ -1126,64 +1332,52 @@ export class AnikotoScraper extends BaseProvider {
     season?: number,
     altTitle?: string,
   ): Promise<AnikotoCard | null> {
-    const search = extractTitle(title).title;
+    const extracted = extractTitle(title);
+    const search = extracted.title;
     if (!search) return null;
-    const cacheKey = `anikoto:title:${type}:${title.toLowerCase()}:${year ?? ""}:${season ?? ""}`;
+    const effectiveSeason = season ?? extracted.season;
+    const cacheKey = `anikoto:title:${type}:${title.toLowerCase()}:${year ?? ""}:${effectiveSeason ?? ""}`;
     const cached: AnikotoCard | null = cache.get(cacheKey);
     if (cached) return cached;
 
-    try {
-      const params = new URLSearchParams({ keyword: search, page: "1" });
+    const fetchSearchCards = async (keyword: string): Promise<AnikotoCard[]> => {
+      const params = new URLSearchParams({ keyword, page: "1" });
       const url = `${this.baseUrl}/search?${params.toString()}`;
       const html = await this.getHtml(url);
-      if (!html) return null;
-
+      if (!html) return [];
       const $ = cheerio.load(html);
       const main = $(".ani.items").first();
-      const cards = filterCardsByType(
+      return filterCardsByType(
         parseAnikotoCards(
           main.length > 0 ? (main.html() ?? "") : html,
           this.baseUrl,
         ),
         type,
       );
-      if (cards.length === 0) return null;
+    };
 
-      const candidates: Array<{ title: string; card: AnikotoCard }> = [];
-      for (const card of cards) {
-        candidates.push({ title: card.title, card });
-        if (card.altTitle && card.altTitle !== card.title) {
-          candidates.push({ title: card.altTitle, card });
-        }
-      }
+    try {
+      const cards = await fetchSearchCards(search);
+      let matched = matchAnikotoCard(
+        cards,
+        title,
+        year,
+        effectiveSeason,
+        altTitle,
+      );
 
-      let matched: AnikotoCard | null = null;
-      if (season && season > 1) {
-        try {
-          const seasonMatch = matchTitle(
-            candidates,
-            `${title} Season ${season}`,
-            year,
-          );
-          matched = seasonMatch[0]?.card ?? null;
-        } catch {
-          matched = null;
-        }
-      }
-
-      if (!matched) {
-        try {
-          const fallbackMatch = matchTitle(
-            candidates,
+      if (!matched && effectiveSeason && effectiveSeason > 1) {
+        const seasonCards = await fetchSearchCards(
+          `${search} Season ${effectiveSeason}`,
+        );
+        if (seasonCards.length > 0) {
+          matched = matchAnikotoCard(
+            seasonCards,
             title,
             year,
-            season,
+            effectiveSeason,
             altTitle,
           );
-          matched = fallbackMatch[0]?.card ?? null;
-        } catch (error) {
-          this.logger.debug(`Title match skipped | ${title} | ${error}`);
-          return null;
         }
       }
 
@@ -1209,17 +1403,32 @@ export class AnikotoScraper extends BaseProvider {
     return card?.slug ?? null;
   }
 
-  private toPreview(card: AnikotoCard, type: ContentType): MetaPreview {
-    const preview: MetaPreview = {
-      id: `${Prefix.ANIKOTO}:${card.slug}`,
+  private async toPreview(
+    card: AnikotoCard,
+    type: ContentType,
+    config: UserConfig,
+    saveToDb = true,
+  ): Promise<MetaPreview> {
+    const tmdbDetail = await tmdb.searchDetail(
+      card.title,
       type,
-      name: card.title,
-    };
-    if (card.poster) {
-      preview.poster = card.poster;
-      preview.background = card.poster;
-    }
-    return preview;
+      card.year,
+    );
+    return ProviderService.buildCatalogPreview(
+      {
+        provider: this.name,
+        externalId: card.slug,
+        prefix: Prefix.ANIKOTO,
+        title: card.title,
+        type,
+        sitePoster: card.poster ?? "",
+        ...(card.year !== undefined ? { year: card.year } : {}),
+        tmdbDetail,
+        saveToDb,
+        includeBackground: Boolean(card.poster),
+      },
+      config,
+    );
   }
 
   private toMetaVideo(watch: AnikotoWatch, episode: AnikotoEpisode): MetaVideo {
@@ -1275,9 +1484,7 @@ export class AnikotoScraper extends BaseProvider {
       if (!watch?.animeId) return [];
       const watchUrl = `${this.baseUrl}/watch/${encodeURIComponent(slug)}/ep-${episode}`;
       const episodes = await this.getEpisodes(watch.animeId, watchUrl);
-      const episodeData =
-        episodes.find((item) => item.number === episode) ??
-        episodes[episode - 1];
+      const episodeData = selectAnikotoEpisode(episodes, episode);
       if (!episodeData?.ids) return [];
 
       const serversUrl = `${this.baseUrl}/ajax/server/list?servers=${encodeURIComponent(
@@ -1365,7 +1572,6 @@ export class AnikotoScraper extends BaseProvider {
         embedAvailable: megaPlayPageAvailable(page),
       };
       if (!fileId) {
-        cache.set(cacheKey, result, 30 * 60 * 1000);
         return result;
       }
 
@@ -1373,9 +1579,7 @@ export class AnikotoScraper extends BaseProvider {
       let metadata: unknown = null;
       let sourceFile: string | null = null;
       for (const route of routes) {
-        const url = `${origin}/${route}?id=${encodeURIComponent(
-          fileId,
-        )}&id=${encodeURIComponent(fileId)}`;
+        const url = `${origin}/${route}?id=${encodeURIComponent(fileId)}`;
         const answer = await this.getMegaPlayJson(url, `${origin}/`);
         if (!answer) continue;
         if (metadata === null) metadata = answer;
@@ -1410,7 +1614,9 @@ export class AnikotoScraper extends BaseProvider {
         failedHosts,
       );
 
-      cache.set(cacheKey, result, 30 * 60 * 1000);
+      if (result.masterUrl) {
+        cache.set(cacheKey, result, 30 * 60 * 1000);
+      }
       return result;
     });
   }
@@ -1456,7 +1662,9 @@ export class AnikotoScraper extends BaseProvider {
     const result = routes
       ? [...new Set([...routes, MEGAPLAY_FALLBACK_ROUTE])]
       : [MEGAPLAY_FALLBACK_ROUTE];
-    cache.set(cacheKey, result, 30 * 60 * 1000);
+    if (routes) {
+      cache.set(cacheKey, result, 30 * 60 * 1000);
+    }
     return result;
   }
 
@@ -1568,20 +1776,41 @@ export class AnikotoScraper extends BaseProvider {
     url: string,
     referer: string,
     timeoutMs: number = 15000,
+    extraHeaders?: Record<string, string>,
   ): Promise<string | null> {
     if (!isSafePublicUrl(url)) return null;
     try {
-      const response = await fetch(url, {
-        headers: {
-          "User-Agent": ENV.USER_AGENT,
-          Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
-          Referer: referer,
-        },
-        signal: AbortSignal.timeout(timeoutMs),
-        redirect: "follow",
-      });
-      if (!response.ok) return null;
-      return await response.text();
+      let currentUrl = url;
+      for (
+        let redirects = 0;
+        redirects <= MAX_MEGAPLAY_REDIRECTS;
+        redirects++
+      ) {
+        if (!isSafePublicUrl(currentUrl)) return null;
+        const response = await fetch(currentUrl, {
+          headers: {
+            "User-Agent": ENV.USER_AGENT,
+            Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
+            Referer: referer,
+            ...extraHeaders,
+          },
+          signal: AbortSignal.timeout(timeoutMs),
+          redirect: "manual",
+        });
+
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get("location");
+          if (!location || redirects === MAX_MEGAPLAY_REDIRECTS) return null;
+          const nextUrl = new URL(location, currentUrl).toString();
+          if (!isSafePublicUrl(nextUrl)) return null;
+          currentUrl = nextUrl;
+          continue;
+        }
+
+        if (!response.ok) return null;
+        return await response.text();
+      }
+      return null;
     } catch {
       return null;
     }
@@ -1592,7 +1821,10 @@ export class AnikotoScraper extends BaseProvider {
     referer: string,
     timeoutMs: number = 15000,
   ): Promise<T | null> {
-    const body = await this.getMegaPlayText(url, referer, timeoutMs);
+    const body = await this.getMegaPlayText(url, referer, timeoutMs, {
+      Accept: "application/json, text/javascript, */*; q=0.01",
+      "X-Requested-With": "XMLHttpRequest",
+    });
     if (!body) return null;
     try {
       return JSON.parse(body) as T;
