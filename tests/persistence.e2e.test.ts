@@ -171,6 +171,73 @@ describe("catalog mapping and persistence", () => {
     expect(children).not.toHaveBeenCalled();
   });
 
+  it("runs TMDB fallback only on clean catalog misses when fallback is enabled", async () => {
+    vi.spyOn(db, "getCatalogMappings").mockResolvedValue([]);
+    vi.spyOn(db, "upsertContentsByTmdb").mockResolvedValue([]);
+    vi.spyOn(db, "upsertProviderContents").mockResolvedValue();
+    const fallbackDetail = { ...detail, tmdbId: 2002, imdbId: "tt2002002" };
+    const search = vi.spyOn(tmdb, "searchPreview").mockResolvedValue(null);
+    const fallback = vi
+      .spyOn(tmdb, "searchPreviewFallback")
+      .mockResolvedValue(fallbackDetail);
+
+    // Without fallback enabled: never invokes searchPreviewFallback
+    await buildCatalogPage([{ ...card, saveToDb: false }], {
+      ...options,
+      meta: false,
+    });
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(fallback).not.toHaveBeenCalled();
+
+    // With fallback enabled on a clean miss: falls back and resolves IMDb ID
+    const page = await buildCatalogPage(
+      [
+        {
+          ...card,
+          externalId: "102",
+          title: "Knot (Uncut Version)",
+          country: "Thai",
+          year: 0,
+          saveToDb: false,
+          fallback: true,
+        },
+      ],
+      { ...options, meta: false },
+    );
+    expect(page[0]?.id).toBe("tt2002002");
+    expect(fallback).toHaveBeenCalledWith(
+      "Knot (Uncut Version)",
+      "series",
+      "TH",
+      undefined,
+    );
+
+    // On transient searchPreview failure: does not hammer TMDB with fallback
+    fallback.mockClear();
+    search.mockImplementationOnce(async () => {
+      const { markIncomplete } = await import("../src/utils/operation.js");
+      markIncomplete();
+      return null;
+    });
+    const op: Operation = {};
+    await withOperation(op, () =>
+      buildCatalogPage(
+        [
+          {
+            ...card,
+            externalId: "103",
+            title: "Transient Miss",
+            saveToDb: false,
+            fallback: true,
+          },
+        ],
+        { ...options, meta: false },
+      ),
+    );
+    expect(op.incomplete).toBe(true);
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
   it("skips a child after parent failure and skips all persistence with the database disabled", async () => {
     const sync = vi
       .spyOn(ProviderService, "syncContentAndProvider")

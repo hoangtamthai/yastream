@@ -17,7 +17,13 @@ import { ENV } from "../../utils/env.js";
 import { handleError } from "../../utils/error.js";
 import { extractTitle, normalize, safeParseYear } from "../../utils/format.js";
 import { Logger } from "../../utils/logger.js";
-import { markIncomplete } from "../../utils/operation.js";
+import {
+  currentOperation,
+  markIncomplete,
+  Operation,
+  recordFailure,
+  withOperation,
+} from "../../utils/operation.js";
 import { writes } from "../background/queue.js";
 
 export interface CatalogInput {
@@ -35,6 +41,7 @@ export interface CatalogInput {
   isNsfw?: boolean;
   nsfwThumbnail?: string;
   includeBackground?: boolean;
+  fallback?: boolean;
 }
 
 type Options = Pick<UserConfig, "nsfw" | "meta" | "poster" | "posterUrl">;
@@ -58,7 +65,9 @@ const countries: Record<string, string> = {
   Taiwan: "TW",
   Taiwanese: "TW",
   "Hong Kong": "HK",
+  Hongkong: "HK",
   Filipino: "PH",
+  Philippine: "PH",
   Philippines: "PH",
   US: "US",
 };
@@ -257,7 +266,14 @@ export async function buildCatalogPage(
     ...new Map(inputs.map((item) => [identity(item), item])).values(),
   ];
   const matches = await localMatches(unique);
-  const searches = new Map<string, ReturnType<typeof tmdb.searchPreview>>();
+  const searches = new Map<
+    string,
+    Promise<{ found: ContentDetail | null; failed: boolean }>
+  >();
+  const fallbacks = new Map<
+    string,
+    ReturnType<typeof tmdb.searchPreviewFallback>
+  >();
   const lookups = new Map<string, ReturnType<typeof tmdb.externalIds>>();
   const requiresImdb =
     !options.meta ||
@@ -295,9 +311,40 @@ export async function buildCatalogPage(
         ]);
         const search =
           searches.get(query) ??
-          tmdb.searchPreview(title, input.type, input.year, country);
+          (async () => {
+            const op: Operation = {
+              background: currentOperation()?.background ?? false,
+            };
+            const found = await withOperation(op, () =>
+              tmdb.searchPreview(title, input.type, input.year, country),
+            );
+            if (op.failure) recordFailure(op.failure);
+            if (op.incomplete) markIncomplete();
+            return { found, failed: Boolean(op.failure || op.incomplete) };
+          })();
         searches.set(query, search);
-        match = (await search) ?? undefined;
+        const { found, failed } = await search;
+        match = found ?? undefined;
+        if (!match && !failed && input.fallback) {
+          const fallbackCountry = country ?? input.country;
+          const fallbackYear = input.year || undefined;
+          const fallbackQuery = JSON.stringify([
+            input.type,
+            input.title,
+            fallbackYear,
+            fallbackCountry,
+          ]);
+          const fallback =
+            fallbacks.get(fallbackQuery) ??
+            tmdb.searchPreviewFallback(
+              input.title,
+              input.type,
+              fallbackCountry,
+              fallbackYear,
+            );
+          fallbacks.set(fallbackQuery, fallback);
+          match = (await fallback) ?? undefined;
+        }
       }
       if (match?.tmdbId && requiresImdb && !match.imdbId) {
         const id = `${input.type}:${match.tmdbId}`;
