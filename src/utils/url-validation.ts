@@ -87,6 +87,20 @@ export function urlExpiry(url: string) {
   return Infinity;
 }
 
+export function assertSafeMediaRedirect(
+  sourceUrl: string,
+  headers: Record<string, string> | undefined,
+  target: unknown,
+): void {
+  if (
+    typeof target !== "string" ||
+    !isSafePublicUrl(target) ||
+    (headers && new URL(target).origin !== new URL(sourceUrl).origin)
+  ) {
+    throw new Error("Invalid media redirect");
+  }
+}
+
 /**
  * Checks if a URL's hostname (or dotted host) matches any of the given hosts or their subdomains.
  */

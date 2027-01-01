@@ -118,8 +118,8 @@ export async function upsertContentsByTmdb(
     return [buildContentRow(uuidv7(), { ...detail, tmdbId }, ttlMs)];
   });
   const distinct = dedupeByKey(rows, (row) => `${row.type}:${row.tmdbId}`);
-  for (const batch of chunkArray(distinct, BATCH_SIZE)) {
-    const result = await primaryDb
+  const upsertBatch = (batch: EContentInsert[]) =>
+    primaryDb!
       .insert(content)
       .values(batch)
       .onConflictDoUpdate({
@@ -147,7 +147,27 @@ export async function upsertContentsByTmdb(
         tmdbId: content.tmdbId,
         type: content.type,
       });
-    saved.push(...result);
+
+  for (const batch of chunkArray(distinct, BATCH_SIZE)) {
+    try {
+      saved.push(...(await upsertBatch(batch)));
+    } catch (error) {
+      const code =
+        (error as { code?: string; cause?: { code?: string } })?.code ??
+        (error as { cause?: { code?: string } })?.cause?.code;
+      if (batch.length <= 1 || code !== "23505") throw error;
+      for (const row of batch) {
+        try {
+          saved.push(...(await upsertBatch([row])));
+        } catch (rowError) {
+          handleError(
+            rowError,
+            dbLogger,
+            `Failed to upsert content ${row.title}`,
+          );
+        }
+      }
+    }
   }
   return saved;
 }
@@ -185,18 +205,6 @@ export async function getCatalogMappings(ids: string[]) {
     .from(providerContent)
     .leftJoin(content, eq(content.id, providerContent.contentId))
     .where(inArray(providerContent.id, ids));
-}
-
-export async function expireChangedContent(
-  type: "movie" | "series",
-  ids: string[],
-) {
-  if (!primaryDb || !ids.length) return [];
-  return primaryDb
-    .update(content)
-    .set({ ttl: 0 })
-    .where(and(eq(content.type, type), inArray(content.tmdbId, ids)))
-    .returning({ tmdbId: content.tmdbId });
 }
 
 export async function getContentByTmdb(

@@ -14,12 +14,7 @@ import {
 } from "../src/lib/manifest.js";
 import { Provider } from "../src/source/provider.js";
 import { cache } from "../src/utils/cache.js";
-import { ENV } from "../src/utils/env.js";
-import {
-  enrichment,
-  speculative,
-  writes,
-} from "../src/service/background/queue.js";
+import { enrichment, writes } from "../src/service/background/queue.js";
 import { tvdb } from "../src/source/tvdb.js";
 
 // ── Network boundary mocks (providers, addon handlers, and Hono router are REAL) ──
@@ -641,14 +636,9 @@ describe("Stremio Addon E2E — All Providers", () => {
   });
 
   afterEach(async () => {
-    await Promise.all([
-      enrichment.whenIdle(),
-      speculative.whenIdle(),
-      writes.whenIdle(),
-    ]);
+    await Promise.all([enrichment.whenIdle(), writes.whenIdle()]);
     vi.useRealTimers();
     vi.restoreAllMocks();
-    ENV.PREFETCH_NEXT_EPISODE = false;
   });
 
   afterAll(() => {
@@ -1360,46 +1350,6 @@ describe("Stremio Addon E2E — All Providers", () => {
       expect(missing.body.streams).toHaveLength(1);
       expect(fallback).toHaveBeenCalledWith("9999", "series");
       expect(urls("external_source=tvdb_id")).toHaveLength(2);
-    });
-
-    it("prefetches only the known next episode metadata, never its media", async () => {
-      const fixture = mockAxiosGet.getMockImplementation()!;
-      ENV.PREFETCH_NEXT_EPISODE = true;
-      mockAxiosGet.mockImplementation(async (url: string) => {
-        if (url.includes("api/episodes/55502"))
-          return {
-            episode: {
-              id: 55502,
-              servers: [{ eId: 88002, langName: "English Sub" }],
-            },
-          };
-        if (url.includes("api/ep/88002"))
-          return [
-            {
-              name: "second",
-              videourl: "https://cdn.example/ep2.m3u8",
-              videotype: 2,
-            },
-          ];
-        return fixture(url);
-      });
-      const enc = makeEncodedConfig({
-        stream: [Provider.ASIANTV],
-        info: false,
-      });
-      const path = `/${enc}/stream/series/asiantv:555:1:`;
-      await Promise.all([
-        stremioJson(path + "1.json"),
-        stremioJson(path + "1.json"),
-      ]);
-      await speculative.whenIdle();
-      expect(urls("api/episodes/55502")).toHaveLength(1);
-      expect(urls("api/ep/88002")).toHaveLength(0);
-      expect((await stremioJson(path + "2.json")).body.streams).toHaveLength(1);
-      await speculative.whenIdle();
-      expect(urls("api/episodes/55502")).toHaveLength(1);
-      expect(urls("api/episodes/55503")).toHaveLength(0);
-      expect(mockAxiosPost).not.toHaveBeenCalled();
     });
   });
 

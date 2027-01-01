@@ -1,7 +1,7 @@
 import { cache, TTL_MS } from "../cache.js";
 import { createSemaphore, createSingleflight } from "../concurrency.js";
 import { hashSHA256 } from "../crypto.js";
-import { operationSignal, recordFailure, timeRemaining } from "../operation.js";
+import { recordFailure } from "../operation.js";
 import { ENV } from "../env.js";
 import { FlareSolverrError } from "../error.js";
 import { formatError, Logger, sanitizeUrl } from "../logger.js";
@@ -81,7 +81,7 @@ async function requestFlareSolverr(
         cmd,
         url,
         session,
-        maxTimeout: Math.min(MAX_TIMEOUT, timeRemaining()),
+        maxTimeout: MAX_TIMEOUT,
         waitInSeconds,
         disableMedia: true,
       };
@@ -104,7 +104,7 @@ async function requestFlareSolverr(
       cache.set(cacheKey, result, TTL_MS.stream);
       return result;
     } catch (error) {
-      recordFailure(operationSignal()?.aborted ? "timeout" : "failed");
+      recordFailure("failed");
       logger.error(
         `FlareSolverr request failed | ${sanitizeUrl(url)} | ${formatError(error)}`,
       );
@@ -112,7 +112,7 @@ async function requestFlareSolverr(
     }
   };
 
-  if (cmd === "request.get" && !operationSignal()) {
+  if (cmd === "request.get") {
     return flareSingleflight(cacheKey, exec);
   }
   return exec();
@@ -161,7 +161,7 @@ export async function sendFlareSolverr(
       method: "POST",
       headers,
       body: JSON.stringify(payload),
-      signal: operationSignal(AbortSignal.timeout(timeoutMs))!,
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
       await res.body?.cancel();
@@ -172,5 +172,5 @@ export async function sendFlareSolverr(
       throw new FlareSolverrError(`Request failed: ${data.message}`);
     }
     return data;
-  }, operationSignal());
+  });
 }

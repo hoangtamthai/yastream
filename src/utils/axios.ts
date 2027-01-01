@@ -35,9 +35,7 @@ import { formatError, Logger, sanitizeUrl } from "./logger.js";
 import {
   currentOperation,
   limitValidity,
-  operationSignal,
   recordFailure,
-  timeRemaining,
 } from "./operation.js";
 import { getWebshareProxyConfig } from "./proxy/webshare.js";
 import { matchesAnyHost, matchesHost } from "./url-validation.js";
@@ -210,7 +208,6 @@ const cacheClients = new Set<AxiosInstance>([
 const logger = new Logger("AXIOS");
 const share = createSingleflight((key) => cacheEvent(key, "shared"));
 const tmdbSlots = createSemaphore(ENV.TMDB_CONCURRENCY, 128);
-let tmdbPausedUntil = 0;
 const services = new Map([
   [tmdbClient, "tmdb"],
   [kisskhClient, "kisskh"],
@@ -252,10 +249,6 @@ function requestKey(
   )}`;
 }
 
-function requestTimeout(config: AxiosRequestConfig | undefined) {
-  return Math.max(1, Math.min(config?.timeout || 10_000, timeRemaining()));
-}
-
 interface KisskhSession {
   cookies: FlareSolverrCookie[] | null;
   userAgent: string | null;
@@ -292,9 +285,7 @@ async function getKisskhSessionHeaders(url: string): Promise<KisskhSession> {
     }
     return session;
   };
-  return operationSignal()
-    ? load()
-    : cookieOnce(KISSKH_SESSION_CACHE_KEY, load);
+  return cookieOnce(KISSKH_SESSION_CACHE_KEY, load);
 }
 
 function parseRetryAfterMs(error: unknown): number | null {
@@ -365,11 +356,6 @@ async function executeWithRetry<T>(
   const client = getClient(url);
   const service = services.get(client) ?? "other";
   const operation = client === tmdbClient ? operationName(url, label) : label;
-  const remaining = timeRemaining();
-  if (Number.isFinite(remaining)) {
-    budgetMs = Math.min(budgetMs, ENV.RETRY_TIMEOUT_MS, remaining);
-  }
-  callerSignal = operationSignal(callerSignal);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), budgetMs);
   const combinedSignal = callerSignal
@@ -383,9 +369,6 @@ async function executeWithRetry<T>(
     ) {
       attempt++;
       const send = async () => {
-        if (client === tmdbClient && tmdbPausedUntil > Date.now()) {
-          throw new RateLimitError("TMDB cooling down");
-        }
         try {
           const value = await fn(combinedSignal, attempt);
           metrics.upstream?.inc({ service, operation, outcome: "ok" });
@@ -403,13 +386,6 @@ async function executeWithRetry<T>(
                   ? "cancelled"
                   : "failed",
           });
-          if (client === tmdbClient && status === 429) {
-            tmdbPausedUntil = Math.max(
-              tmdbPausedUntil,
-              Date.now() +
-                Math.max(250, parseRetryAfterMs(error) ?? ENV.RETRY_DELAY_MS),
-            );
-          }
           throw error;
         }
       };
@@ -425,10 +401,6 @@ async function executeWithRetry<T>(
         return { ok: true, value };
       } catch (error) {
         lastError = error;
-        if (error instanceof RateLimitError) {
-          isRateLimit = true;
-          break;
-        }
         const status =
           error instanceof AxiosError ? error.response?.status : undefined;
         const decision = shouldRetryStatus(status, attempt);
@@ -590,8 +562,8 @@ export async function axiosGet<T>(
           }
         }
         const response = await http.get(url, {
+          timeout: reqTimeout,
           ...config,
-          timeout: requestTimeout(config),
           headers,
           signal,
         });
@@ -630,8 +602,7 @@ export async function axiosGet<T>(
     return result;
   };
   const result =
-    operationSignal(config?.signal as AbortSignal | undefined) ||
-    config?.beforeRedirect
+    config?.signal || config?.beforeRedirect
       ? await execute()
       : await share(urlKey, execute);
   if (result.ok) {
@@ -664,8 +635,8 @@ export async function axiosHead(
       url,
       async (signal) => {
         await defaultClient.head(url, {
+          timeout: reqTimeout,
           ...config,
-          timeout: requestTimeout(config),
           signal,
         });
         return true;
@@ -697,7 +668,7 @@ export async function axiosHead(
     return false;
   };
 
-  if (config?.signal || operationSignal() || config?.beforeRedirect) {
+  if (config?.signal || config?.beforeRedirect) {
     return execute();
   }
   return share(urlKey, execute);
@@ -730,8 +701,8 @@ export async function axiosPost<T>(
       url,
       async (signal) => {
         const response = await http.post(url, postData, {
+          timeout: reqTimeout,
           ...config,
-          timeout: requestTimeout(config),
           signal,
         });
         return response.data as T;
@@ -746,7 +717,7 @@ export async function axiosPost<T>(
 
   // Only idempotent, already cacheable lookups can share a POST.
   const result =
-    shouldCache && !operationSignal(callerSignal)
+    shouldCache && !callerSignal
       ? await share(urlKey, execute)
       : await execute();
   if (result.ok) {

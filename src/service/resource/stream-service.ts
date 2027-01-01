@@ -20,7 +20,7 @@ import {
   applyStreamInfoToRow,
   checkWorkingStream,
   parseInfo,
-  optionalStreamInfo,
+  probeStreamInfo,
 } from "../../utils/info.js";
 import { limitValidity, markIncomplete } from "../../utils/operation.js";
 import { writes } from "../background/queue.js";
@@ -85,7 +85,7 @@ class StreamService {
             const checked = await validateLink(url);
             if (!checked) return;
             if (config.info && !checkWorkingStream(info)) {
-              info = optionalStreamInfo(url, undefined, checked) ?? info;
+              info = (await probeStreamInfo(url, undefined, checked)) ?? info;
             }
             const extended = Math.min(
               Math.max(ttl ?? 0, TTL_MS.stream) * 2,
@@ -103,7 +103,7 @@ class StreamService {
               cache.delete(`stream:service:${id}`);
             });
           } else if (config.info && !checkWorkingStream(info)) {
-            info = optionalStreamInfo(url) ?? info;
+            info = (await probeStreamInfo(url)) ?? info;
           }
           limitValidity(Math.min(expires, signedExpiry));
         }
@@ -163,7 +163,9 @@ class StreamService {
     const valid = streams.flatMap((result) =>
       result.status === "fulfilled" && result.value ? [result.value] : [],
     );
-    if (valid.length && valid.length !== streams.length) markIncomplete();
+    if (streams.some((result) => result.status === "rejected")) {
+      markIncomplete();
+    }
     return valid;
   }
 

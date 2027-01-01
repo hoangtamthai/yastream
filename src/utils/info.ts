@@ -1,8 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { EStream, StreamInsert } from "../db/schema/stream.js";
-import { probing } from "../service/background/queue.js";
-import { limitValidity, operationSignal, timeRemaining } from "./operation.js";
 import { axiosGet } from "./axios.js";
 import { cache, TTL_MS } from "./cache.js";
 import { createSemaphore, createSingleflight } from "./concurrency.js";
@@ -11,7 +9,11 @@ import { ENV } from "./env.js";
 import { handleError, ProbeInfoError } from "./error.js";
 import { formatError, Logger, sanitizeUrl } from "./logger.js";
 import { getWebshareProxyUrl } from "./proxy/webshare.js";
-import { isSafePublicUrl, urlExpiry } from "./url-validation.js";
+import {
+  assertSafeMediaRedirect,
+  isSafePublicUrl,
+  urlExpiry,
+} from "./url-validation.js";
 
 const execFileAsync = promisify(execFile);
 const logger = new Logger("INFO");
@@ -119,41 +121,12 @@ function probeId(url: string, headers?: Record<string, string>) {
   return `probe:${hashSHA256(url)}:${headerKey(headers)}`;
 }
 
-// Reuse the response already obtained during resolution. An optional process
-// must never hold up a playable URL or crowd out foreground requests.
-export function optionalStreamInfo(
-  url: string,
-  headers?: Record<string, string>,
-  snapshot?: Playlist,
-) {
-  if (!isSafePublicUrl(url) || urlExpiry(url) <= Date.now()) return;
-  const key = probeId(url, headers);
-  const known = cache.get<StreamInfo>(key);
-  if (known) return known;
-  const body = matchingPlaylist(url, headers, snapshot);
-  const partial = body ? parsePlaylist(url, body).info : undefined;
-  if (partial?.resolution && partial.minutes !== undefined) {
-    cache.set(key, partial, TTL_MS.stream);
-    return partial;
-  }
-  if (!cache.get(`${key}:cooldown`)) {
-    probing.enqueue("probe", key, async () => {
-      if (urlExpiry(url) <= Date.now()) return;
-      if (!(await probeStreamInfo(url, headers, snapshot)))
-        cache.set(`${key}:cooldown`, true, 60_000);
-    });
-  }
-  // Serve freshly probed fields on a subsequent request.
-  limitValidity(Date.now() + 15_000);
-  return partial;
-}
-
 export async function probeStreamInfo(
   url: string,
   headers?: Record<string, string>,
   snapshot?: Playlist,
 ): Promise<StreamInfo | undefined> {
-  if (!isSafePublicUrl(url)) {
+  if (!isSafePublicUrl(url) || urlExpiry(url) <= Date.now()) {
     return undefined;
   }
   const sanitizedHeaders = sanitizeRequestHeaders(headers);
@@ -161,7 +134,7 @@ export async function probeStreamInfo(
   const cached = cache.get(probeKey) as StreamInfo | null;
   if (cached) return cached;
 
-  const probe = async () => {
+  return probeSingleflight(probeKey, async () => {
     let info: StreamInfo | undefined = undefined;
     try {
       const uri = new URL(url);
@@ -182,8 +155,7 @@ export async function probeStreamInfo(
       );
     }
     return info;
-  };
-  return operationSignal() ? probe() : probeSingleflight(probeKey, probe);
+  });
 }
 
 function extractResolution(streams?: ProbeStream[]): Resolution | undefined {
@@ -285,7 +257,9 @@ async function probeM3u8(
       url,
       {
         ...(headers ? { headers } : {}),
-        maxRedirects: 0,
+        maxRedirects: 2,
+        beforeRedirect: (options) =>
+          assertSafeMediaRedirect(url, headers, options["href"]),
         maxContentLength: 1024 * 1024,
         responseType: "text",
       },
@@ -439,25 +413,19 @@ async function runFfprobe(
   args: string[],
   env?: Record<string, string | undefined>,
 ): Promise<string> {
-  const signal = operationSignal();
-  signal?.throwIfAborted();
-  const timeout = Math.min(10_000, timeRemaining());
-  if (timeout <= 0) throw new ProbeInfoError("Deadline exceeded");
   if (typeof Bun !== "undefined") {
     const proc = Bun.spawn(["ffprobe", ...args], {
       stdout: "pipe",
       stderr: "pipe",
       ...(env ? { env } : {}),
     });
-    const kill = () => {
+    const timer = setTimeout(() => {
       try {
         proc.kill();
       } catch {
         // ignore if already exited
       }
-    };
-    signal?.addEventListener("abort", kill, { once: true });
-    const timer = setTimeout(kill, timeout);
+    }, 10_000);
     try {
       const [stdout, stderr, exitCode] = await Promise.all([
         new Response(proc.stdout).text(),
@@ -470,13 +438,11 @@ async function runFfprobe(
       return stdout;
     } finally {
       clearTimeout(timer);
-      signal?.removeEventListener("abort", kill);
     }
   }
 
   const { stdout } = await execFileAsync("ffprobe", args, {
-    timeout,
-    ...(signal ? { signal } : {}),
+    timeout: 10_000,
     ...(env ? { env } : {}),
   });
   return stdout;
@@ -515,7 +481,7 @@ export async function getProbeInfo(
     } catch (error) {
       throw new ProbeInfoError(`FFprobe failed: ${formatError(error)}`);
     }
-  }, operationSignal());
+  });
 }
 
 export function toQuality(resolution: Resolution) {

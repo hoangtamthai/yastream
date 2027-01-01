@@ -35,7 +35,6 @@ const families = new Set([
   "provider",
   "mapping",
   "poster",
-  "prefetch",
 ]);
 
 export function cacheEvent(key: string, event: string) {
@@ -55,13 +54,6 @@ class GlobalCache {
       this.sweepExpired();
     }, SWEEP_INTERVAL_MS);
     timer.unref?.();
-  }
-
-  // Reserved for infrequent, batched invalidations, never the request path.
-  invalidate(matches: (key: string, value: unknown) => boolean) {
-    for (const [key, entry] of this.cache) {
-      if (matches(key, entry.value)) this.delete(key);
-    }
   }
 
   private estimateEntryBytes(key: string, value: unknown): number | null {

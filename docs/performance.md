@@ -5,11 +5,11 @@ Yastream waits for **all selected providers that support the requested ID**. It 
 ## Request handling
 
 - Concurrent requests with the same resource, content ID, episode and relevant options share one operation per server process. Provider eligibility is checked first. Stream keys include a digest of credentials, proxy settings and IP scope. Provider results keep the original ID namespace, so a TMDB number and the same TVDB number cannot collide.
-- A complete stream or subtitle list can be cached for up to 30 minutes. The earliest source expiry, recognized signed URL expiry and remaining database validity can shorten that window. Each hit reports the time left. A missing provider, failed lookup or job notice prevents caching the whole list. Successful providers remain reusable. A successful search with a verified empty result can be held for 30 seconds.
+- A complete stream or subtitle list can be cached for up to 30 minutes. The earliest source expiry, recognized signed URL expiry and remaining database validity can shorten that window. Each hit reports the time left. A failed lookup, ambiguous empty result or job notice prevents caching the whole list while keeping successful providers reusable. A successful search with a confirmed no-match can be held for 30 seconds.
 - Yastream rechecks signed links after the last provider finishes. It recognizes Unix timestamps in `expires`, `Expires`, `expire` and `exp`, including links inside MediaFlow and subtitle URLs. Opaque signatures rely on the provider's cache lifetime.
 - Streams containing credentials or IP-bound settings and catalogs with custom poster templates use `private, no-store`. Incomplete stream and subtitle responses use `no-store`.
 - Expired direct links need a valid public HLS playlist or a bounded video byte-range response. Failed checks fall back to provider resolution. Hoster and TorBox links use their own resolution paths.
-- Optional stream information can arrive on a later request. Yastream reuses matching playlists, includes available information immediately and limits the cache lifetime of a response awaiting more details to 15 seconds. The subprocess queue has two workers and 24 waiting places. Protected KissKH subtitle bodies load when a track is selected.
+- When `info` is enabled, Yastream reuses matching HLS playlists during probing and keeps probe cache keys scoped by request headers, with a bounded `ffprobe` queue. Protected KissKH subtitle bodies load on demand when a track is selected.
 
 ## Catalogs and TMDB
 
@@ -39,13 +39,9 @@ Set these options in the server environment and restart the process after a chan
 | --- | --- | --- |
 | `CATALOG_LAZY_ENRICHMENT` | `true` | Set to `false` to wait for enriched catalog cards. |
 | `WARM_CACHE` | `true` | Stagger up to four public first pages at startup and every 61 minutes. Also refresh TMDB image configuration. Searches and custom templates are excluded. |
-| `TMDB_CONCURRENCY` | `5` | Maximum simultaneous TMDB HTTP attempts per process. Foreground work has priority. HTTP 429 pauses new attempts according to Retry-After. |
-| `TMDB_SYNC_CHANGES` | `false` | With PostgreSQL enabled, check movie and TV changes daily. Mark matching local records stale and refresh on demand. Leave off for small caches. |
-| `PROVIDER_TIMEOUT_MS` | `0` | Zero keeps existing per-request HTTP limits. A positive value imposes an independent time budget on each provider operation, including retries. Slow sources may be omitted when enabled. |
-| `PROVIDER_CIRCUIT_BREAKER` | `false` | After five consecutive transient failures for one provider operation, pause new calls for 30 seconds. Allow a single recovery request. Cached successes stay available. |
-| `PREFETCH_NEXT_EPISODE` | `false` | Allow one speculative AsianTV metadata request for a known next episode. No mirror fetch, playback URL, subtitle body, probe, download or recursive prefetch. Other providers do not expose an equivalent safe lookup. |
+| `TMDB_CONCURRENCY` | `5` | Maximum simultaneous TMDB HTTP attempts per process. Foreground work has priority over background tasks, and background tasks stop immediately on HTTP 429. |
 
-Background writes use two workers and up to 100 waiting tasks. They run parent writes before dependent writes. Queues are in memory. An overload or forced shutdown can drop optional cache updates. Normal shutdown allows up to five seconds to drain background work before closing PostgreSQL. The durable MKVDrama job flow remains separate.
+Background writes use two workers and up to 100 waiting tasks. They run parent writes before dependent writes. Queues are in memory. An overload or forced shutdown can drop optional cache updates. Normal shutdown drops queued catalog enrichments, caps in-flight enrichment draining, and reserves remaining shutdown time (up to five seconds total) to flush pending database writes before closing PostgreSQL. The durable MKVDrama job flow remains separate.
 
 ## Verify changes
 
@@ -53,4 +49,4 @@ The pull request workflow runs `bun run typecheck` and `bun run test:e2e:offline
 
 For monitoring, enable `PROMETHEUS_ENABLED`, set `METRICS_TOKEN` and scrape `/metrics` with that bearer token. Metric names use the sanitized display name as their prefix. Compare p50 and p95 for `resource_duration_seconds` by resource and cache state. For streams, compare `first_stream_seconds` with `stream_wait_seconds` and track `stream_provider_count` and `stream_responses_total` together. The wait histogram measures the delay after the first URL on the same request.
 
-Watch `provider_duration_seconds`, `upstream_requests_total`, `cache_events_total` and `background_tasks_total` for retries, queue drops and provider health. Prefetch records `requested` and `used` events under the `prefetch` cache family. Leave optional limits off if provider coverage falls and disable prefetch if the extra requests are rarely reused.
+Watch `provider_duration_seconds`, `upstream_requests_total`, `cache_events_total` and `background_tasks_total` for retries, queue drops and provider health.

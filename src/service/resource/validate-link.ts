@@ -10,8 +10,10 @@ import {
   Playlist,
   sanitizeRequestHeaders,
 } from "../../utils/info.js";
-import { operationSignal, timeRemaining } from "../../utils/operation.js";
-import { isSafePublicUrl } from "../../utils/url-validation.js";
+import {
+  assertSafeMediaRedirect,
+  isSafePublicUrl,
+} from "../../utils/url-validation.js";
 
 const checks = createSemaphore(4, 32);
 const once = createSingleflight();
@@ -25,11 +27,9 @@ export async function validateLink(
   if (!isSafePublicUrl(url)) return null;
   const headers = sanitizeRequestHeaders(raw);
   const signature = headerKey(headers);
-  const parent = operationSignal();
   const run = async () => {
-    const timeout = Math.min(3000, timeRemaining());
-    if (timeout <= 0) return null;
-    const signal = operationSignal(AbortSignal.timeout(timeout))!;
+    const timeout = 3000;
+    const signal = AbortSignal.timeout(timeout);
     try {
       return await checks(async () => {
         const hls = new URL(url).pathname.toLowerCase().endsWith(".m3u8");
@@ -41,13 +41,7 @@ export async function validateLink(
           maxContentLength: hls ? 512 * 1024 : 4096,
           maxRedirects: 2,
           beforeRedirect(options) {
-            const target = options["href"];
-            if (
-              typeof target !== "string" ||
-              !isSafePublicUrl(target) ||
-              (headers && new URL(target).origin !== new URL(url).origin)
-            )
-              throw new Error("Invalid media redirect");
+            assertSafeMediaRedirect(url, headers, options["href"]);
           },
         });
         const bytes = Buffer.from(response.data);
@@ -93,5 +87,5 @@ export async function validateLink(
       return null;
     }
   };
-  return parent ? run() : once(`${hashSHA256(url)}:${signature}`, run);
+  return once(`${hashSHA256(url)}:${signature}`, run);
 }

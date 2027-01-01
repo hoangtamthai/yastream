@@ -8,7 +8,6 @@ import {
   currentOperation,
   markIncomplete,
   Operation,
-  operationSignal,
   recordFailure,
   withOperation,
 } from "../utils/operation.js";
@@ -118,7 +117,6 @@ const keyFor = (type: ContentType, id: string | number) =>
   `tmdb:${language}:${media(type)}:${id}`;
 
 async function shared<T>(key: string, load: () => Promise<T>) {
-  if (operationSignal()) return load();
   // Keep the lookup outcome separate from other titles on the initiating
   // page. Every page sharing a failed search must remain eligible to retry.
   const { value, operation } = await once(key, async () => {
@@ -481,22 +479,6 @@ class TMDBService extends BaseMeta {
         return null;
       }
     });
-  }
-
-  async changes(type: Media, page: number) {
-    return this._getRequest<{ results: { id: number }[]; total_pages: number }>(
-      `/${path(type)}/changes`,
-      { page: String(page) },
-    );
-  }
-
-  invalidate(id: number, type: Media) {
-    const key = keyFor(type, id);
-    const ids = this.cachedIds(id, type);
-    if (ids?.imdbId) cache.delete(keyFor(type, ids.imdbId));
-    if (ids?.tvdbId) cache.delete(keyFor(type, `tvdb:${ids.tvdbId}`));
-    for (const suffix of ["", ":full", ":ids", ":no-imdb"])
-      cache.delete(key + suffix);
   }
 
   // Request with auth

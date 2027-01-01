@@ -3,8 +3,6 @@ import { AsyncLocalStorage } from "node:async_hooks";
 export type Failure =
   "failed" | "timeout" | "limited" | "unavailable" | "auth" | "cancelled";
 export interface Operation {
-  signal?: AbortSignal;
-  deadline?: number;
   failure?: Failure;
   expiresAt?: number;
   background?: boolean;
@@ -12,8 +10,7 @@ export interface Operation {
   incomplete?: boolean;
 }
 
-// Scope nested HTTP calls to one provider operation. A caller sharing work does
-// not own its lifetime, and background tasks never inherit a request deadline.
+// Scope nested HTTP/DB calls to one provider operation.
 const operations = new AsyncLocalStorage<Operation>();
 export const currentOperation = () => operations.getStore();
 
@@ -33,20 +30,6 @@ export function limitValidity(expiresAt: number) {
   if (operation) {
     operation.expiresAt = Math.min(operation.expiresAt ?? Infinity, expiresAt);
   }
-}
-
-export function operationSignal(signal?: AbortSignal) {
-  const parent = currentOperation()?.signal;
-  return parent && signal
-    ? AbortSignal.any([signal, parent])
-    : (parent ?? signal);
-}
-
-export function timeRemaining() {
-  const deadline = currentOperation()?.deadline;
-  return deadline === undefined
-    ? Infinity
-    : Math.max(0, Math.floor(deadline - performance.now()));
 }
 
 // Only mark absence after a successful, complete provider search.

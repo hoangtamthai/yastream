@@ -2,7 +2,6 @@ import type { Provider } from "../../source/provider.js";
 import { metrics } from "../../utils/analytic/prometheus.js";
 import { cache, cacheEvent, TTL_MS } from "../../utils/cache.js";
 import { createSingleflight } from "../../utils/concurrency.js";
-import { ENV } from "../../utils/env.js";
 import { handleError, providerFailure } from "../../utils/error.js";
 import { urlExpiry } from "../../utils/url-validation.js";
 import { Logger } from "../../utils/logger.js";
@@ -13,8 +12,6 @@ import {
 } from "../../utils/operation.js";
 
 type Resource = "stream" | "subtitles" | "meta" | "catalog" | "resolve";
-type Breaker = { failures: number; until: number; trial: boolean };
-const breakers = new Map<string, Breaker>();
 const logger = new Logger("PROVIDERS");
 const providerOnce = createSingleflight((key) => cacheEvent(key, "shared"));
 const resourceOnce = createSingleflight((key) => cacheEvent(key, "shared"));
@@ -54,69 +51,20 @@ export function sharedResource<T>(
   });
 }
 
-export function providerAvailable(provider: Provider, resource: Resource) {
-  const state = breakers.get(`${resource}:${provider}`);
-  return !ENV.PROVIDER_CIRCUIT_BREAKER || !state?.until;
-}
-
-function acquire(key: string) {
-  if (!ENV.PROVIDER_CIRCUIT_BREAKER) return true;
-  const state = breakers.get(key);
-  if (!state?.until) return true;
-  if (state.trial || state.until > Date.now()) return false;
-  state.trial = true;
-  return true;
-}
-
-function settle(key: string, operation: Operation, successful: boolean) {
-  if (!ENV.PROVIDER_CIRCUIT_BREAKER) return;
-  if (successful || (!operation.failure && !operation.incomplete)) {
-    breakers.delete(key);
-    return;
-  }
-  const state = breakers.get(key) ?? { failures: 0, until: 0, trial: false };
-  state.trial = false;
-  if (operation.failure !== "failed" && operation.failure !== "timeout") return;
-  if (++state.failures >= 5) state.until = Date.now() + 30_000;
-  breakers.set(key, state);
-}
-
-// The timer belongs to shared provider work. One subscriber cannot cancel
-// another, and a successful sibling never aborts this operation.
 export async function callProvider<T>(
   resource: Resource,
   provider: Provider,
   load: () => Promise<T>,
   usable: (value: T) => boolean,
 ): Promise<{ value?: T; operation: Operation }> {
-  const key = `${resource}:${provider}`;
   const operation: Operation = {
     background: currentOperation()?.background ?? false,
   };
   const started = performance.now();
-  if (!acquire(key)) {
-    metrics.provider?.observe({ resource, provider, outcome: "open" }, 0);
-    return { operation: { failure: "unavailable" } };
-  }
-  let timer: ReturnType<typeof setTimeout> | undefined;
   let successful = false;
   let pending = false;
   try {
-    let timeout: Promise<never> | undefined;
-    if (ENV.PROVIDER_TIMEOUT_MS > 0) {
-      const controller = new AbortController();
-      operation.signal = controller.signal;
-      operation.deadline = started + ENV.PROVIDER_TIMEOUT_MS;
-      timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          operation.failure = "timeout";
-          controller.abort();
-          reject(controller.signal.reason);
-        }, ENV.PROVIDER_TIMEOUT_MS);
-      });
-    }
-    const task = withOperation(operation, load);
-    const value = await (timeout ? Promise.race([task, timeout]) : task);
+    const value = await withOperation(operation, load);
     pending =
       resource === "stream" &&
       Array.isArray(value) &&
@@ -130,8 +78,6 @@ export async function callProvider<T>(
       handleError(error, logger, `${provider} ${resource} failed`);
     return { operation };
   } finally {
-    clearTimeout(timer);
-    settle(key, operation, successful);
     const outcome =
       operation.failure ??
       (pending ? "pending" : undefined) ??
@@ -271,7 +217,9 @@ export async function collectSources<T extends Link, C extends object>(
         );
       }
       if (
-        aggregate.providerCount === providers.length &&
+        !aggregate.failed &&
+        aggregate.items.length > 0 &&
+        aggregate.items.every((item) => Boolean(item.url)) &&
         aggregate.expiresAt > Date.now()
       ) {
         cache.set(key, aggregate, aggregate.expiresAt - Date.now());
@@ -284,9 +232,7 @@ export async function collectSources<T extends Link, C extends object>(
   if (firstAt !== undefined) timing.firstAt = firstAt;
   timing.providerCount = providerCount;
   timing.result = providerCount
-    ? providerCount === providers.length &&
-      !failed &&
-      items.every((item) => item.url)
+    ? !failed && expiresAt > 0 && items.every((item) => Boolean(item.url))
       ? "complete"
       : "partial"
     : items.length

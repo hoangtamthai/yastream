@@ -94,8 +94,17 @@ export abstract class PhimBaseProvider extends BaseProvider {
       ...item,
       title: item.origin_name || item.name,
     }));
-    const [detail] = matchTitle(searchItems, title, year, season);
-    return detail?.slug ?? null;
+    try {
+      const [detail] = matchTitle(searchItems, title, year, season);
+      if (!detail?.slug) {
+        confirmedMiss();
+        return null;
+      }
+      return detail.slug;
+    } catch {
+      confirmedMiss();
+      return null;
+    }
   }
 
   /**

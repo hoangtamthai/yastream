@@ -90,46 +90,32 @@ describe("request lifecycle", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it("caps GET, HEAD and POST timeouts after user settings and skips retries outside the remaining budget", async () => {
-    vi.useFakeTimers();
-    const operation: Operation = {
-      deadline: performance.now() + 400,
-      signal: new AbortController().signal,
-    };
-    const url = "https://provider.example/budget";
-    send.mockResolvedValue({ data: { ok: true } });
-    await withOperation(operation, async () => {
-      await axiosGet(url, { timeout: 10_000 });
-      await vi.advanceTimersByTimeAsync(150);
-      await axiosHead(url, { timeout: 10_000 });
-      await axiosPost(url, "fixture", { timeout: 10_000 });
-      send.mockRejectedValueOnce(limited("10"));
-      await expect(axiosGet(url + "/limited")).rejects.toBeInstanceOf(
-        RateLimitError,
-      );
-    });
-    expect(send.mock.calls.map((args) => args.at(-1).timeout)).toEqual([
-      400, 250, 250, 250,
-    ]);
-    expect(operation.failure).toBe("limited");
-    expect(send).toHaveBeenCalledTimes(4);
-  });
-
-  it("honors Retry-After and pauses background work without retry storms", async () => {
+  it("honors Retry-After for foreground requests while stopping background work immediately on 429", async () => {
     vi.useFakeTimers();
     send
       .mockRejectedValueOnce(limited("1"))
+      .mockRejectedValueOnce(limited("1"))
       .mockResolvedValue({ data: { id: 123 } });
-    const slow = request(123);
-    await vi.advanceTimersByTimeAsync(999);
-    expect(send).toHaveBeenCalledTimes(1);
+    const foreground = request(123);
+    await vi.advanceTimersByTimeAsync(100);
     await expect(
       withOperation({ background: true }, () => request(124)),
     ).rejects.toBeInstanceOf(RateLimitError);
-    expect(send).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(await slow).toEqual({ id: 123 });
     expect(send).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(900);
+    expect(await foreground).toEqual({ id: 123 });
+    expect(send).toHaveBeenCalledTimes(3);
+  });
+
+  it("passes request timeouts through on GET, HEAD and POST", async () => {
+    const url = "https://provider.example/timeouts";
+    send.mockResolvedValue({ data: { ok: true } });
+    await axiosGet(url, { timeout: 2500 });
+    await axiosHead(url, { timeout: 3500 });
+    await axiosPost(url, "fixture", { timeout: 4500 });
+    expect(send.mock.calls.map((args) => args.at(-1).timeout)).toEqual([
+      2500, 3500, 4500,
+    ]);
   });
 });
 

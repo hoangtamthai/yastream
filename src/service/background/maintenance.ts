@@ -1,48 +1,10 @@
 import type { ContentType } from "@stremio-addon/sdk";
-import { expireChangedContent } from "../../db/queries.js";
 import { buildCatalogHandler } from "../../lib/addon.js";
 import { buildManifest } from "../../lib/manifest.js";
-import type { ContentDetail } from "../../source/meta.js";
 import { tmdb } from "../../source/tmdb.js";
-import { cache, TTL_MS } from "../../utils/cache.js";
+import { TTL_MS } from "../../utils/cache.js";
 import { ENV } from "../../utils/env.js";
-import { enrichment, speculative } from "./queue.js";
-
-async function syncChanges() {
-  const expired = new Set<string>();
-  try {
-    for (const type of ["movie", "series"] as const) {
-      let pages = 1;
-      for (let page = 1; page <= pages; page++) {
-        const response = await tmdb.changes(type, page);
-        if (!Array.isArray(response.results) || !response.results.length) break;
-        pages = Math.min(500, response.total_pages);
-        const affected = await expireChangedContent(
-          type,
-          response.results.map((entry) => String(entry.id)),
-        );
-        for (const row of affected) {
-          if (!row.tmdbId) continue;
-          tmdb.invalidate(Number(row.tmdbId), type);
-          expired.add(`${type}:${row.tmdbId}`);
-        }
-      }
-    }
-  } finally {
-    if (expired.size) {
-      cache.invalidate((key, value) => {
-        const detail = key.startsWith("mapping:")
-          ? (value as { detail: ContentDetail }).detail
-          : key.startsWith("content:")
-            ? (value as ContentDetail)
-            : undefined;
-        return Boolean(
-          detail?.tmdbId && expired.has(`${detail.type}:${detail.tmdbId}`),
-        );
-      });
-    }
-  }
-}
+import { enrichment } from "./queue.js";
 
 export function startMaintenance() {
   const timers: ReturnType<typeof setTimeout>[] = [];
@@ -82,11 +44,6 @@ export function startMaintenance() {
           }),
         );
       });
-    });
-  }
-  if (ENV.TMDB_SYNC_CHANGES && ENV.DATABASE_ENABLED) {
-    schedule(60_000, TTL_MS.content, () => {
-      speculative.enqueue("changes", "tmdb", syncChanges);
     });
   }
   return () => {

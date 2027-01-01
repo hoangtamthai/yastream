@@ -18,7 +18,6 @@ import { buildCatalogPage } from "../service/provider/catalog.js";
 import { ENV } from "../utils/env.js";
 import {
   handleProviderError,
-  MatchingError,
   OnetouchDetailError,
   OnetouchEpisodeError,
   OnetouchSearchError,
@@ -32,12 +31,16 @@ import {
 } from "../utils/operation.js";
 import {
   headerKey,
-  optionalStreamInfo,
   Playlist,
+  probeStreamInfo,
   sanitizeRequestHeaders,
 } from "../utils/info.js";
 import { CountryCode, iso639FromCountryCode } from "../utils/language.js";
-import { isSafePublicUrl, urlExpiry } from "../utils/url-validation.js";
+import {
+  assertSafeMediaRedirect,
+  isSafePublicUrl,
+  urlExpiry,
+} from "../utils/url-validation.js";
 import { ContentDetail } from "./meta.js";
 import { BaseProvider, DeferCatalog } from "./provider.js";
 import { tmdb } from "./tmdb.js";
@@ -424,7 +427,7 @@ export class OnetouchtvScrapper extends BaseProvider {
           const snapshot = await this.getFinalPlaylist(source.url, headers);
           const { url } = snapshot;
           const info = config.info
-            ? optionalStreamInfo(url, headers, snapshot)
+            ? await probeStreamInfo(url, headers, snapshot)
             : undefined;
           const formatTitle = formatStreamTitle(
             detail.result.title,
@@ -487,7 +490,9 @@ export class OnetouchtvScrapper extends BaseProvider {
             ...(headers ? { headers } : {}),
             responseType: "text",
             maxContentLength: 1024 * 1024,
-            maxRedirects: 0,
+            maxRedirects: 2,
+            beforeRedirect: (options) =>
+              assertSafeMediaRedirect(playlistUrl, headers, options["href"]),
           },
           0,
         );
@@ -621,9 +626,18 @@ export class OnetouchtvScrapper extends BaseProvider {
       return { result: [] };
     }
     const result = data.result ?? [];
-    const details = isFilter ? matchTitle(result, title, year, season) : result;
-    if (!details[0]) throw new MatchingError("No matching search results");
-    return { result: details };
+    if (!isFilter) return { result };
+    try {
+      const details = matchTitle(result, title, year, season);
+      if (!details[0]) {
+        confirmedMiss();
+        return { result: [] };
+      }
+      return { result: details };
+    } catch {
+      confirmedMiss();
+      return { result: [] };
+    }
   }
 
   async getDetail(

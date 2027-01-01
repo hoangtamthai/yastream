@@ -257,6 +257,18 @@ describe("saved link validation", () => {
     expect(get).toHaveBeenCalledTimes(1);
   });
 
+  it("does not mark the operation incomplete when an expired DB row sits alongside a fresh one", async () => {
+    vi.spyOn(db, "getStreamsJoinProvider").mockResolvedValue([
+      entry(url + "?expires=1000000000", 60_000),
+      entry(url, 60_000),
+    ]);
+    const operation: Operation = {};
+    const result = await withOperation(operation, request);
+    expect(result).toHaveLength(1);
+    expect(result[0]?.url).toBe(url);
+    expect(operation.incomplete).toBeUndefined();
+  });
+
   it("shares a bounded HLS check and refreshes only after success", async () => {
     vi.spyOn(db, "getStreamsJoinProvider").mockResolvedValue([entry(url)]);
     const update = vi.spyOn(db, "updateStreamMetadata").mockResolvedValue();

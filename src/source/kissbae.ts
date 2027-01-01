@@ -17,9 +17,7 @@ import {
   confirmedMiss,
   limitValidity,
   markIncomplete,
-  operationSignal,
   recordFailure,
-  timeRemaining,
 } from "../utils/operation.js";
 import { urlExpiry } from "../utils/url-validation.js";
 import { axiosGet } from "../utils/axios.js";
@@ -29,7 +27,7 @@ import { KISSBAE_ORIGIN, VIDBOLT_ORIGIN } from "../utils/constant.js";
 import { handleProviderError } from "../utils/error.js";
 import { formatStreamTitle, safeParseYear } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
-import { optionalStreamInfo } from "../utils/info.js";
+import { probeStreamInfo } from "../utils/info.js";
 import { ContentDetail } from "./meta.js";
 import { BaseProvider, DeferCatalog } from "./provider.js";
 
@@ -129,10 +127,7 @@ const BROWSER_HEADERS: Record<string, string> = {
   "Accept-Language": "en-US,en;q=0.9",
 };
 
-const once = createSingleflight();
-function share<T>(key: string, fn: () => Promise<T>) {
-  return operationSignal() ? fn() : once(key, fn);
-}
+const share = createSingleflight();
 
 const vidboltClient = axios.create({
   timeout: 15000,
@@ -140,28 +135,24 @@ const vidboltClient = axios.create({
 });
 
 async function vidboltGet<T>(url: string, headers: Record<string, string>) {
-  const signal = operationSignal();
-  signal?.throwIfAborted();
   const operation = url.includes("/api/resolve") ? "resolve" : "embed";
   try {
-    const response = await vidboltClient.get<T>(url, {
-      headers,
-      ...(signal ? { signal } : {}),
-      timeout: Math.max(1, Math.min(15_000, timeRemaining())),
-    });
+    const response = await vidboltClient.get<T>(url, { headers });
     metrics.upstream?.inc({ service: "vidbolt", operation, outcome: "ok" });
     return response;
   } catch (error) {
     const status = axios.isAxiosError(error)
       ? error.response?.status
       : undefined;
-    const outcome = signal?.aborted
-      ? "timeout"
-      : status === 429
-        ? "limited"
-        : status && status < 500
-          ? "unavailable"
-          : "failed";
+    const outcome =
+      axios.isAxiosError(error) &&
+      (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT")
+        ? "timeout"
+        : status === 429
+          ? "limited"
+          : status && status < 500
+            ? "unavailable"
+            : "failed";
     metrics.upstream?.inc({ service: "vidbolt", operation, outcome });
     recordFailure(outcome);
     throw error;
@@ -335,7 +326,9 @@ export class KissbaeScraper extends BaseProvider {
 
       const settled = await Promise.allSettled(
         resolved.sources.map(async (source) => {
-          const info = config.info ? optionalStreamInfo(source.url) : undefined;
+          const info = config.info
+            ? await probeStreamInfo(source.url)
+            : undefined;
           const formatTitle = formatStreamTitle(
             title,
             year,
@@ -513,8 +506,11 @@ export class KissbaeScraper extends BaseProvider {
         season ?? 1,
         altTitle,
       );
-      return match ?? null;
+      if (match) return match;
+      confirmedMiss();
+      return null;
     } catch {
+      confirmedMiss();
       return null;
     }
   }

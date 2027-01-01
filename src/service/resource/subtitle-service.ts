@@ -12,7 +12,7 @@ import { extractCount, onCacheReadError } from "../../db/query/helpers.js";
 import { SubtitleInsert } from "../../db/schema/subtitle.js";
 import { cache, TTL_MS } from "../../utils/cache.js";
 import { API, SUBTITLES } from "../../utils/constant.js";
-import { limitValidity, markIncomplete } from "../../utils/operation.js";
+import { limitValidity } from "../../utils/operation.js";
 import { urlExpiry } from "../../utils/url-validation.js";
 import { getOrigin } from "../../utils/domain.js";
 
@@ -72,7 +72,6 @@ class SubtitleService {
         url,
       });
     }
-    if (subtitles.length && subtitles.length !== rows.length) markIncomplete();
     return subtitles;
   }
 

@@ -35,15 +35,11 @@ import {
   safeParseYear,
 } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
-import { applyStreamInfoToRow, optionalStreamInfo } from "../utils/info.js";
+import { applyStreamInfoToRow, probeStreamInfo } from "../utils/info.js";
 import { CountryCode, iso639FromCountryCode } from "../utils/language.js";
 import { sanitizeUrl } from "../utils/logger.js";
 import { createSingleflight } from "../utils/concurrency.js";
-import {
-  confirmedMiss,
-  recordFailure,
-  operationSignal,
-} from "../utils/operation.js";
+import { confirmedMiss, recordFailure } from "../utils/operation.js";
 import {
   isSafePublicUrl,
   matchesHost,
@@ -531,7 +527,7 @@ export class KissKHScraperr extends BaseProvider {
     const url = this._fixUrl(stream.Video);
     if (matchesHost(url, TICKCOUNTER_HOST)) return [];
 
-    const info = config.info ? optionalStreamInfo(url) : undefined;
+    const info = config.info ? await probeStreamInfo(url) : undefined;
 
     const formatTitle = formatStreamTitle(title, year, season, episode, info);
     const streamDatas: Stream[] = [
@@ -601,7 +597,7 @@ export class KissKHScraperr extends BaseProvider {
       this.tokenJsCode = jsCode;
       return jsCode;
     };
-    return operationSignal() ? load() : this.tokenScriptOnce("script", load);
+    return this.tokenScriptOnce("script", load);
   }
 
   private async _getToken(episodeId: string, uid: string): Promise<string> {
@@ -648,11 +644,16 @@ export class KissKHScraperr extends BaseProvider {
       confirmedMiss();
       return [];
     }
-    const show = isFilter
-      ? matchTitle(searchData, title, year, season, altTitle)
-      : searchData;
-    this.logger.debug(`SeriesId/MovieId | ${JSON.stringify(show[0]?.id)}`);
-    return show;
+    if (!isFilter) return searchData;
+    try {
+      const show = matchTitle(searchData, title, year, season, altTitle);
+      if (!show.length) confirmedMiss();
+      this.logger.debug(`SeriesId/MovieId | ${JSON.stringify(show[0]?.id)}`);
+      return show;
+    } catch {
+      confirmedMiss();
+      return [];
+    }
   }
 
   public async getDetail(kisskhId: string): Promise<KisskhDetail> {

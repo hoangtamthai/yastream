@@ -5,7 +5,7 @@ import { handleProviderError } from "../utils/error.js";
 import { formatStreamTitle } from "../utils/format.js";
 import { limitValidity, markIncomplete } from "../utils/operation.js";
 import { urlExpiry } from "../utils/url-validation.js";
-import { optionalStreamInfo } from "../utils/info.js";
+import { probeStreamInfo } from "../utils/info.js";
 import { CountryCode, iso639FromCountryCode } from "../utils/language.js";
 import { getMediaflowproxyM3u8Url } from "../utils/mediaflowproxy.js";
 import { ContentDetail } from "./meta.js";
@@ -66,7 +66,7 @@ export class KkphimScraper extends PhimBaseProvider {
           const link = item.link_m3u8;
           limitValidity(urlExpiry(link));
           // Probe original upstream URL instead of user-supplied MediaFlowProxy URL
-          const info = config.info ? optionalStreamInfo(link) : undefined;
+          const info = config.info ? await probeStreamInfo(link) : undefined;
           const proxyLink = getMediaflowproxyM3u8Url(link, config);
           const label =
             serverName ||

@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskQueue } from "../src/service/background/queue.js";
 import {
-  callProvider,
   collectSources,
   RequestTiming,
 } from "../src/service/resource/provider-results.js";
@@ -12,10 +11,8 @@ import {
   createSemaphore,
   createSingleflight,
 } from "../src/utils/concurrency.js";
-import { ENV } from "../src/utils/env.js";
 import {
   confirmedMiss,
-  currentOperation,
   limitValidity,
   recordFailure,
 } from "../src/utils/operation.js";
@@ -40,20 +37,11 @@ function collect(
     load,
   );
 }
-const original = {
-  breaker: ENV.PROVIDER_CIRCUIT_BREAKER,
-  timeout: ENV.PROVIDER_TIMEOUT_MS,
-};
-
 beforeEach(() => {
   cache.clearAll();
   content.mockClear();
-  ENV.PROVIDER_CIRCUIT_BREAKER = false;
-  ENV.PROVIDER_TIMEOUT_MS = 0;
 });
 afterEach(() => {
-  ENV.PROVIDER_CIRCUIT_BREAKER = original.breaker;
-  ENV.PROVIDER_TIMEOUT_MS = original.timeout;
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -211,49 +199,27 @@ describe("full selected source collection", () => {
     expect(failed).toHaveBeenCalledTimes(2);
   });
 
-  it("aborts an opted-in provider timeout and keeps the successful sibling", async () => {
+  it("caches multi-provider responses bounded by a confirmed miss without masking failures", async () => {
     vi.useFakeTimers();
-    ENV.PROVIDER_TIMEOUT_MS = 200;
-    let signal: AbortSignal | undefined;
-    const result = collect(async (name) => {
-      if (name === Provider.ASIANTV) return [fast];
-      signal = currentOperation()!.signal;
-      return new Promise<Item[]>((_resolve, reject) =>
-        signal!.addEventListener("abort", () => reject(signal!.reason)),
-      );
-    });
-    await vi.advanceTimersByTimeAsync(201);
-    expect(signal?.aborted).toBe(true);
-    expect(await result).toEqual({ items: [fast] });
-  });
-
-  it("counts only transient failures, serves hot entries and admits one half-open trial", async () => {
-    vi.useFakeTimers();
-    ENV.PROVIDER_CIRCUIT_BREAKER = true;
-    const provider = Provider.KISSBAE;
-    const live = vi.fn(async () => [fast]);
-    await collect(live, "hot", [provider]);
-    const outage = vi.fn(async () => {
-      recordFailure("failed");
+    const timing = new RequestTiming();
+    const load = vi.fn(async (name: Provider): Promise<Item[]> => {
+      if (name === Provider.KISSKH) return [fast];
+      confirmedMiss();
       return [];
     });
-    const call = (load: () => Promise<Item[]>) =>
-      callProvider("stream", provider, load, (items) => items.length > 0);
-    for (let i = 0; i < 6; i++)
-      await call(async () => {
-        recordFailure("auth");
-        return [];
-      });
-    for (let i = 0; i < 6; i++) await call(outage);
-    expect(outage).toHaveBeenCalledTimes(5);
-    expect((await collect(live, "hot", [provider])).items).toEqual([fast]);
-    expect(live).toHaveBeenCalledTimes(1);
+    const first = await collect(load, "mixed", sources, timing);
+    expect(first.items).toEqual([fast]);
+    expect(first.cacheMaxAge).toBe(30);
+    expect(timing.result).toBe("complete");
+    const hitTiming = new RequestTiming();
+    const second = await collect(load, "mixed", sources, hitTiming);
+    expect(hitTiming.state).toBe("hit");
+    expect(second.items).toEqual([fast]);
+    expect(load).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(30_001);
-    const trial = call(live);
-    expect((await call(live)).operation.failure).toBe("unavailable");
-    expect((await trial).value).toEqual([fast]);
-    expect((await call(live)).value).toEqual([fast]);
-    expect(live).toHaveBeenCalledTimes(3);
+    await collect(load, "mixed", sources);
+    // Only the 30s confirmed-miss provider re-runs; KissKH stays cached.
+    expect(load).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -294,23 +260,23 @@ describe("bounded shared work", () => {
     expect(events).toEqual(["first", "foreground", "background"]);
   });
 
-  it("aborts an active probe and drops queued probes at the shutdown deadline", async () => {
-    const queue = new TaskQueue(1, 1);
+  it("drops queued waiting tasks immediately on drain(timeout, true) while letting active work finish", async () => {
+    const queue = new TaskQueue(1, 2);
     const dropped = vi.fn(async () => {});
-    let signal: AbortSignal | undefined;
+    let finishActive!: () => void;
     const started = new Promise<void>((ready) => {
-      queue.enqueue("probe", "first", async () => {
-        signal = currentOperation()!.signal!;
+      queue.enqueue("catalog", "first", async () => {
         ready();
-        await new Promise<void>((resolve) =>
-          signal!.addEventListener("abort", () => resolve(), { once: true }),
-        );
+        await new Promise<void>((resolve) => {
+          finishActive = resolve;
+        });
       });
     });
     await started;
-    queue.enqueue("probe", "other", dropped);
-    await queue.drain(5);
-    expect(signal?.aborted).toBe(true);
+    queue.enqueue("catalog", "queued", dropped);
+    const draining = queue.drain(1000, true);
+    finishActive();
+    await draining;
     expect(dropped).not.toHaveBeenCalled();
   });
 
