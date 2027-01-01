@@ -1,4 +1,3 @@
-import type { ContentType } from "@stremio-addon/sdk";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import analytics from "./api/router/analytics.js";
@@ -8,8 +7,9 @@ import publicRouter from "./api/router/public.js";
 import stremio from "./api/router/stremio.js";
 import { initMigrations } from "./db/drizzle.js";
 import { pg } from "./db/pg.js";
-import { buildCatalogHandler, initAddonJobs } from "./lib/addon.js";
-import { buildManifest } from "./lib/manifest.js";
+import { initAddonJobs } from "./lib/addon.js";
+import { startMaintenance } from "./service/background/maintenance.js";
+import { drainBackground } from "./service/background/queue.js";
 import { drainJobs } from "./service/job/job.js";
 import { API } from "./utils/constant.js";
 import { ENV } from "./utils/env.js";
@@ -19,25 +19,7 @@ const logger = new Logger("SERVER");
 const HOST = "0.0.0.0";
 const PORT = ENV.PORT;
 
-async function warmCache() {
-  const catalogs = buildManifest().catalogs.filter(
-    (catalog) => !catalog.id.toLowerCase().includes("search"),
-  );
-  await Promise.allSettled(
-    catalogs.map((catalog) =>
-      buildCatalogHandler({
-        type: catalog.type as ContentType,
-        id: catalog.id,
-        extra: {},
-        config: {},
-      }).catch((err) => {
-        logger.warn(
-          `Warm cache failed for ${catalog.type}/${catalog.id} | ${formatError(err)}`,
-        );
-      }),
-    ),
-  );
-}
+let stopMaintenance: (() => void) | undefined;
 
 const app = new Hono();
 const corsMiddleware = cors();
@@ -78,13 +60,7 @@ try {
     },
   });
   logger.log(`yastream running on http://${HOST}:${server.port}`);
-  if (ENV.WARM_CACHE) {
-    warmCache()
-      .then(() => logger.log("Warming cache completed"))
-      .catch((err) =>
-        logger.warn(`Warming cache failed | ${formatError(err)}`),
-      );
-  }
+  stopMaintenance = startMaintenance();
 } catch (error) {
   logger.error(`Fail to start | ${formatError(error)}`);
   process.exit(1);
@@ -95,6 +71,7 @@ function shutdown(signal: string, exitCode = 0): Promise<void> {
   if (shutdownPromise) return shutdownPromise;
   shutdownPromise = (async () => {
     logger.log(signal);
+    stopMaintenance?.();
     try {
       if (server) {
         await Promise.race([
@@ -109,6 +86,11 @@ function shutdown(signal: string, exitCode = 0): Promise<void> {
       await drainJobs(10_000);
     } catch (error) {
       logger.warn(`Error draining jobs | ${formatError(error)}`);
+    }
+    try {
+      await drainBackground(5_000);
+    } catch (error) {
+      logger.warn(`Error draining background tasks | ${formatError(error)}`);
     }
     try {
       await pg?.close();

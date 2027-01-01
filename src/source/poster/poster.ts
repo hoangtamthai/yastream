@@ -1,5 +1,7 @@
 import { ContentType } from "@stremio-addon/sdk";
 import { Prefix, UserConfig } from "../../lib/manifest.js";
+import { cache, TTL_MS } from "../../utils/cache.js";
+import { hashSHA256 } from "../../utils/crypto.js";
 import { axiosHead } from "../../utils/axios.js";
 import { ENV } from "../../utils/env.js";
 import { isSafePublicUrl } from "../../utils/url-validation.js";
@@ -42,8 +44,10 @@ function buildCustomPosterUrl(
 
   const placeholders: Record<string, string | undefined> = {
     id: param.id,
-    imdbId: param.imdbId ?? (param.prefix === Prefix.IMDB ? param.id : undefined),
-    tmdbId: param.tmdbId ?? (param.prefix === Prefix.TMDB ? param.id : undefined),
+    imdbId:
+      param.imdbId ?? (param.prefix === Prefix.IMDB ? param.id : undefined),
+    tmdbId:
+      param.tmdbId ?? (param.prefix === Prefix.TMDB ? param.id : undefined),
     type: param.type,
     tmdbType: param.type === "movie" ? "movie" : "tv",
     prefix: param.prefix === Prefix.IMDB ? "imdb" : param.prefix,
@@ -103,9 +107,19 @@ export function buildPosterUrl(
   return `${cfg.baseUrl}${path}?tmdbKey=${encodeURIComponent(ENV.TMDB_KEY)}&${cfg.style}`;
 }
 
+export function verifiedPoster(
+  param: PosterParam,
+  config: Pick<UserConfig, "poster" | "posterUrl">,
+) {
+  const url = buildPosterUrl(config, param);
+  return url && cache.get(`poster:${hashSHA256(url)}`)
+    ? url
+    : param.fallbackUrl;
+}
+
 export async function getPosterUrl(
   param: PosterParam,
-  config: UserConfig,
+  config: Pick<UserConfig, "poster" | "posterUrl">,
 ): Promise<string> {
   const url = buildPosterUrl(config, param);
   if (!url) return param.fallbackUrl;
@@ -121,5 +135,6 @@ export async function getPosterUrl(
           },
         })
       : await axiosHead(url);
+  if (exists) cache.set(`poster:${hashSHA256(url)}`, true, TTL_MS.provider);
   return exists ? url : param.fallbackUrl;
 }

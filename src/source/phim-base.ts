@@ -5,6 +5,7 @@ import {
   MetaPreview,
 } from "@stremio-addon/sdk";
 import { Prefix, UserConfig } from "../lib/manifest.js";
+import { confirmedMiss } from "../utils/operation.js";
 import { axiosGet } from "../utils/axios.js";
 import { matchTitle, Search } from "../utils/fuse.js";
 import { ContentDetail } from "./meta.js";
@@ -79,7 +80,11 @@ export abstract class PhimBaseProvider extends BaseProvider {
     this.logger.log(`GET search | ${searchUrl}`);
     const data = await axiosGet<PhimSearchResponse>(searchUrl);
     const rawItems = data?.data?.items;
-    if (!rawItems || rawItems.length === 0) return null;
+    if (!rawItems) return null;
+    if (!rawItems.length) {
+      confirmedMiss();
+      return null;
+    }
 
     const filtered = year
       ? rawItems.filter((item) => Number(item.year) === year)
@@ -89,8 +94,17 @@ export abstract class PhimBaseProvider extends BaseProvider {
       ...item,
       title: item.origin_name || item.name,
     }));
-    const [detail] = matchTitle(searchItems, title, year, season);
-    return detail?.slug ?? null;
+    try {
+      const [detail] = matchTitle(searchItems, title, year, season);
+      if (!detail?.slug) {
+        confirmedMiss();
+        return null;
+      }
+      return detail.slug;
+    } catch {
+      confirmedMiss();
+      return null;
+    }
   }
 
   /**

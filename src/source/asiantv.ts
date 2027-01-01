@@ -7,18 +7,23 @@ import {
   Stream,
 } from "@stremio-addon/sdk";
 import { Prefix, UserConfig } from "../lib/manifest.js";
-import ProviderService from "../service/provider/provider-service.js";
 import { axiosGet } from "../utils/axios.js";
+import { urlExpiry } from "../utils/url-validation.js";
+import { createSingleflight } from "../utils/concurrency.js";
+import {
+  confirmedMiss,
+  limitValidity,
+  markIncomplete,
+} from "../utils/operation.js";
 import { cache, TTL_MS } from "../utils/cache.js";
-import { mapWithConcurrency } from "../utils/concurrency.js";
+import { buildCatalogPage, CatalogInput } from "../service/provider/catalog.js";
 import { ASIANTV_ORIGIN } from "../utils/constant.js";
-import { handleError } from "../utils/error.js";
+import { handleProviderError } from "../utils/error.js";
 import { formatStreamTitle, safeParseYear } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
 import { probeStreamInfo } from "../utils/info.js";
 import { ContentDetail } from "./meta.js";
-import { BaseProvider } from "./provider.js";
-import { tmdb } from "./tmdb.js";
+import { BaseProvider, DeferCatalog } from "./provider.js";
 
 export function sortEpisodes(episodes: AsiantvEpisode[]): AsiantvEpisode[] {
   if (episodes.length === 0) return [];
@@ -39,7 +44,7 @@ export function sortEpisodes(episodes: AsiantvEpisode[]): AsiantvEpisode[] {
 export function isPlayableMirror(mirror: AsiantvMirror) {
   return Boolean(
     mirror.videourl &&
-      (mirror.videotype === 2 || mirror.videourl.includes(".m3u8")),
+    (mirror.videotype === 2 || mirror.videourl.includes(".m3u8")),
   );
 }
 
@@ -60,6 +65,8 @@ function episodeReleased(name: string, year: number) {
   return `${releaseYear}-01-01T00:00:00.000Z`;
 }
 
+const episodeOnce = createSingleflight();
+
 export class AsiantvScraper extends BaseProvider {
   baseUrl = ASIANTV_ORIGIN;
   supportedPrefix: Prefix[] = [
@@ -72,6 +79,7 @@ export class AsiantvScraper extends BaseProvider {
   async searchCatalog(
     args: CatalogHandlerArgs,
     config: UserConfig,
+    defer?: DeferCatalog,
   ): Promise<MetaPreview[]> {
     try {
       const { type, extra } = args;
@@ -85,11 +93,17 @@ export class AsiantvScraper extends BaseProvider {
       const movies = data.movies.filter((movie) =>
         this.matchesType(movie, type),
       );
-      return await mapWithConcurrency(movies, 5, (movie) =>
-        this.toMetaPreview(movie, type, config, false),
+      return await buildCatalogPage(
+        movies.map((movie) => this.toInput(movie, type, false)),
+        config,
+        defer,
       );
     } catch (error) {
-      handleError(error, this.logger, `Failed to search ${args.extra.search}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Failed to search ${args.extra.search}`,
+      );
       return [];
     }
   }
@@ -97,6 +111,7 @@ export class AsiantvScraper extends BaseProvider {
   async getCatalog(
     args: CatalogHandlerArgs,
     config: UserConfig,
+    defer?: DeferCatalog,
   ): Promise<MetaPreview[]> {
     try {
       const { id, type, extra } = args;
@@ -112,11 +127,17 @@ export class AsiantvScraper extends BaseProvider {
       const movies = data.movies.filter((movie) =>
         this.matchesType(movie, type),
       );
-      return await mapWithConcurrency(movies, 5, (movie) =>
-        this.toMetaPreview(movie, type, config, true),
+      return await buildCatalogPage(
+        movies.map((movie) => this.toInput(movie, type, true, name)),
+        config,
+        defer,
       );
     } catch (error) {
-      handleError(error, this.logger, `Failed to get catalog ${args.id}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Failed to get catalog ${args.id}`,
+      );
       return [];
     }
   }
@@ -159,7 +180,11 @@ export class AsiantvScraper extends BaseProvider {
       if (type === "series" && videos.length > 0) meta.videos = videos;
       return meta;
     } catch (error) {
-      handleError(error, this.logger, `Failed to get meta ${content.title}`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Failed to get meta ${content.title}`,
+      );
       return null;
     }
   }
@@ -170,10 +195,6 @@ export class AsiantvScraper extends BaseProvider {
   ): Promise<Stream[]> {
     const { title, type, year, season, episode, altTitle } = content;
     try {
-      const streamKey = `streams:${type}:${this.name}:${content.id}:${season}:${episode}:${config.info}`;
-      const cached: Stream[] | null = cache.get(streamKey);
-      if (cached) return cached;
-
       let asiantvId = content.asiantvId;
       if (!asiantvId) {
         const found = await this.searchMovie(
@@ -204,16 +225,20 @@ export class AsiantvScraper extends BaseProvider {
       const episodeDetail = await this.getEpisode(target.id);
       if (!episodeDetail?.servers?.length) return [];
 
-      const mirrorsByServer = await Promise.all(
+      const responses = await Promise.allSettled(
         episodeDetail.servers.map(async (server) => ({
           server,
-          mirrors: (await this.getMirrors(server.eId)).filter(
-            isPlayableMirror,
-          ),
+          mirrors: (await this.getMirrors(server.eId)).filter(isPlayableMirror),
         })),
       );
 
-      // Deduplicate mirrors BEFORE probing with ffprobe
+      const mirrorsByServer = responses.flatMap((result) => {
+        if (result.status === "fulfilled") return [result.value];
+        markIncomplete();
+        return [];
+      });
+
+      // Keep distinct signed and language-specific variants.
       const seenKeys = new Set<string>();
       const uniqueMirrors: Array<{
         server: AsiantvServer;
@@ -223,13 +248,7 @@ export class AsiantvScraper extends BaseProvider {
       for (const { server, mirrors } of mirrorsByServer) {
         mirrors.forEach((mirror, index) => {
           if (!mirror.videourl) return;
-          let key = mirror.videourl;
-          try {
-            const parsed = new URL(mirror.videourl);
-            key = `${parsed.origin}${parsed.pathname}`;
-          } catch {
-            // use raw url
-          }
+          const key = JSON.stringify([server.langName, mirror.videourl]);
           if (seenKeys.has(key)) return;
           seenKeys.add(key);
           uniqueMirrors.push({ server, mirror, index });
@@ -261,16 +280,17 @@ export class AsiantvScraper extends BaseProvider {
           return stream;
         }),
       );
+      if (settled.some((result) => result.status === "rejected"))
+        markIncomplete();
       const streams = settled
-        .filter((r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled")
+        .filter(
+          (r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled",
+        )
         .map((r) => r.value);
 
-      if (streams.length > 0) {
-        cache.set(streamKey, streams, TTL_MS.stream);
-      }
       return streams;
     } catch (error) {
-      handleError(error, this.logger, `Failed to get streams ${title}`);
+      handleProviderError(error, this.logger, `Failed to get streams ${title}`);
       return [];
     }
   }
@@ -287,29 +307,36 @@ export class AsiantvScraper extends BaseProvider {
     return data.movie;
   }
 
-  private async getEpisode(
-    id: number,
-  ): Promise<AsiantvEpisodeDetail | null> {
-    const cacheKey = `asiantv:episode:${id}`;
-    const cached: AsiantvEpisodeDetail | null = cache.get(cacheKey);
+  private async getEpisode(id: number): Promise<AsiantvEpisodeDetail | null> {
+    const key = `asiantv:episode:${id}`;
+    const cached = cache.get<AsiantvEpisodeDetail>(key);
     if (cached) return cached;
-    const url = `${this.baseUrl}/api/episodes/${id}`;
-    this.logger.log(`GET episode | ${url}`);
-    const data = await axiosGet<AsiantvEpisodeResponse>(url);
-    if (!data?.episode) return null;
-    cache.set(cacheKey, data.episode, TTL_MS.stream);
-    return data.episode;
+    return episodeOnce(key, async () => {
+      const url = `${this.baseUrl}/api/episodes/${id}`;
+      const data = await axiosGet<AsiantvEpisodeResponse>(url);
+      if (!data?.episode) return null;
+      cache.set(key, data.episode, TTL_MS.stream);
+      return data.episode;
+    });
   }
 
   private async getMirrors(eId: number): Promise<AsiantvMirror[]> {
     const cacheKey = `asiantv:mirrors:${eId}`;
-    const cached: AsiantvMirror[] | null = cache.get(cacheKey);
-    if (cached) return cached;
+    const cached = cache.getWithExpiry<AsiantvMirror[]>(cacheKey);
+    if (cached) {
+      limitValidity(cached.expiresAt);
+      return cached.value;
+    }
     const url = `${this.baseUrl}/api/ep/${eId}`;
     this.logger.log(`GET mirrors | ${url}`);
     const data = await axiosGet<AsiantvMirror[]>(url);
     if (!Array.isArray(data)) return [];
-    cache.set(cacheKey, data, TTL_MS.stream);
+    const expires = Math.min(
+      Date.now() + TTL_MS.stream,
+      ...data.map((mirror) => urlExpiry(mirror.videourl)),
+    );
+    if (data.length) cache.set(cacheKey, data, expires - Date.now());
+    limitValidity(expires);
     return data;
   }
 
@@ -327,48 +354,56 @@ export class AsiantvScraper extends BaseProvider {
     const siteType = type === "movie" ? 2 : 1;
     const url = `${this.baseUrl}/api/movies?search=${encodeURIComponent(title)}&type=${siteType}&limit=10`;
     const data = await axiosGet<AsiantvList>(url);
-    if (!data?.movies?.length) return null;
+    if (!data?.movies?.length) {
+      if (Array.isArray(data?.movies)) confirmedMiss();
+      return null;
+    }
     const candidates = data.movies
       .filter((movie) => this.matchesType(movie, type))
       .map((movie) => ({ ...movie, title: movie.englishTitle || movie.title }));
-    if (candidates.length === 0) return null;
+    if (candidates.length === 0) {
+      confirmedMiss();
+      return null;
+    }
     try {
-      const [match] = matchTitle(candidates, title, year, season ?? 1, altTitle);
+      const [match] = matchTitle(
+        candidates,
+        title,
+        year,
+        season ?? 1,
+        altTitle,
+      );
       if (match) {
         cache.set(cacheKey, match, TTL_MS.provider);
+        return match;
       }
-      return match ?? null;
+      confirmedMiss();
+      return null;
     } catch {
+      confirmedMiss();
       return null;
     }
   }
 
-  private async toMetaPreview(
+  private toInput(
     movie: AsiantvMovie,
     type: ContentType,
-    config: UserConfig,
-    saveToDb = true,
-  ): Promise<MetaPreview> {
-    const displayTitle = movie.englishTitle || movie.title;
-    const tmdbDetail = await tmdb.searchDetail(
-      stripLanguageTag(displayTitle),
+    saveToDb: boolean,
+    country?: string,
+  ): CatalogInput {
+    const title = movie.englishTitle || movie.title;
+    return {
+      provider: this.name,
+      externalId: movie.id,
+      prefix: Prefix.ASIANTV,
+      title,
       type,
-      isValidYear(movie.year) ? movie.year : undefined,
-    );
-    return ProviderService.buildCatalogPreview(
-      {
-        provider: this.name,
-        externalId: movie.id,
-        prefix: Prefix.ASIANTV,
-        title: displayTitle,
-        type,
-        sitePoster: this.imageUrl(movie.poster),
-        year: movie.year,
-        tmdbDetail,
-        saveToDb,
-      },
-      config,
-    );
+      sitePoster: this.imageUrl(movie.poster),
+      ...(isValidYear(movie.year) ? { year: movie.year } : {}),
+      searchTitle: stripLanguageTag(title),
+      country,
+      saveToDb,
+    };
   }
 
   private matchesType(movie: AsiantvMovie, type: ContentType) {

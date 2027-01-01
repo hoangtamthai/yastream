@@ -24,6 +24,8 @@ export enum Provider {
   TVDB = "tvdb",
 }
 
+export type DeferCatalog = (enrich: () => Promise<MetaPreview[]>) => void;
+
 export abstract class BaseProvider {
   abstract baseUrl: string;
   protected headers: Record<string, string> = {
@@ -47,14 +49,18 @@ export abstract class BaseProvider {
     this.displayName = `${ENV.DISPLAY_NAME}\n${name}`;
   }
 
+  getKnownTmdbId?(id: string): string | undefined;
+
   abstract searchCatalog(
     args: CatalogHandlerArgs,
     config: UserConfig,
+    defer?: DeferCatalog,
   ): Promise<MetaPreview[]>;
 
   abstract getCatalog(
     args: CatalogHandlerArgs,
     config: UserConfig,
+    defer?: DeferCatalog,
   ): Promise<MetaPreview[]>;
 
   abstract getMeta(

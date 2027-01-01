@@ -1,4 +1,5 @@
 import { AxiosError } from "axios";
+import { currentOperation, Failure, recordFailure } from "./operation.js";
 import { extractPgCause, formatError, Logger } from "./logger.js";
 
 enum ErrorName {
@@ -156,13 +157,47 @@ function joinLog(message: string, detail: string): string {
   return message ? `${message} | ${detail}` : detail;
 }
 
+export function providerFailure(error: unknown): Failure {
+  if (error instanceof RateLimitError) return "limited";
+  if (error instanceof TorboxAuthError) return "auth";
+  if (
+    error instanceof FuseError ||
+    error instanceof MatchingError ||
+    error instanceof KisskhEpisodeError
+  )
+    return "unavailable";
+  if (error instanceof AxiosError) {
+    if (error.code === "ERR_CANCELED") return "cancelled";
+    if (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT")
+      return "timeout";
+    const status = error.response?.status;
+    if (status === 429) return "limited";
+    if (status === 401 || status === 403) return "auth";
+    if (status && status < 500) return "unavailable";
+  }
+  return "failed";
+}
+
+// Some provider APIs expose [] or null on error. Keep the underlying outcome
+// for the collector before converting the failure to the public fallback.
+export function handleProviderError(
+  error: unknown,
+  logger: Logger,
+  message = "",
+) {
+  if (!currentOperation()?.failure) recordFailure(providerFailure(error));
+  return handleError(error, logger, message);
+}
+
 export function handleError(
   error: unknown,
   logger: Logger = defaultLogger,
   message: string = "",
 ): Error {
   if (error instanceof AppError) {
-    logger[error.logLevel](joinLog(message, `[${error.name}] ${error.message}`));
+    logger[error.logLevel](
+      joinLog(message, `[${error.name}] ${error.message}`),
+    );
     return error;
   }
 

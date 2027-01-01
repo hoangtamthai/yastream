@@ -15,27 +15,24 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import { token_sort_ratio } from "fuzzball";
-import { upsertProviderContent } from "../db/queries.js";
 import { Prefix, UserConfig } from "../lib/manifest.js";
+import { buildCatalogPage, CatalogInput } from "../service/provider/catalog.js";
 import ProviderService from "../service/provider/provider-service.js";
 import { axiosGet } from "../utils/axios.js";
 import { cache, TTL_MS } from "../utils/cache.js";
-import {
-  createSingleflight,
-  mapWithConcurrency,
-} from "../utils/concurrency.js";
+import { createSingleflight } from "../utils/concurrency.js";
 import { ANIKOTO_ORIGIN, MEGAPLAY_ORIGIN } from "../utils/constant.js";
 import { getOrigin } from "../utils/domain.js";
 import { ENV } from "../utils/env.js";
-import { handleError } from "../utils/error.js";
+import { handleProviderError } from "../utils/error.js";
 import { extractTitle, formatStreamTitle, normalize } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
 import { probeStreamInfo } from "../utils/info.js";
 import { findCountryCodes, iso639FromCountryCode } from "../utils/language.js";
+import { confirmedMiss } from "../utils/operation.js";
 import { isSafePublicUrl } from "../utils/url-validation.js";
 import { ContentDetail } from "./meta.js";
-import { BaseProvider } from "./provider.js";
-import { tmdb } from "./tmdb.js";
+import { BaseProvider, DeferCatalog } from "./provider.js";
 
 const MEGAPLAY_MEDIA_REFERER = `${MEGAPLAY_ORIGIN}/`;
 const MEGAPLAY_FALLBACK_ROUTE = "stream/getSources";
@@ -1010,6 +1007,7 @@ export class AnikotoScraper extends BaseProvider {
   async searchCatalog(
     args: CatalogHandlerArgs,
     config: UserConfig,
+    defer?: DeferCatalog,
   ): Promise<MetaPreview[]> {
     const search = args.extra.search?.trim();
     if (!search) return [];
@@ -1043,11 +1041,13 @@ export class AnikotoScraper extends BaseProvider {
         }
       }
 
-      return await mapWithConcurrency(cards, 5, (card) =>
-        this.toPreview(card, type, config, false),
+      return await buildCatalogPage(
+        cards.map((card) => this.toInput(card, type, false)),
+        config,
+        defer,
       );
     } catch (error) {
-      handleError(error, this.logger, `Search failed (${search})`);
+      handleProviderError(error, this.logger, `Search failed (${search})`);
       return [];
     }
   }
@@ -1055,6 +1055,7 @@ export class AnikotoScraper extends BaseProvider {
   async getCatalog(
     args: CatalogHandlerArgs,
     config: UserConfig,
+    defer?: DeferCatalog,
   ): Promise<MetaPreview[]> {
     const { id, type } = args;
     const page = this.getPage(this.pageSize, args.extra.skip);
@@ -1089,11 +1090,13 @@ export class AnikotoScraper extends BaseProvider {
         }
       }
 
-      return await mapWithConcurrency(cards, 5, (card) =>
-        this.toPreview(card, type, config, true),
+      return await buildCatalogPage(
+        cards.map((card) => this.toInput(card, type, true)),
+        config,
+        defer,
       );
     } catch (error) {
-      handleError(error, this.logger, `Catalog failed (${id})`);
+      handleProviderError(error, this.logger, `Catalog failed (${id})`);
       return [];
     }
   }
@@ -1149,10 +1152,9 @@ export class AnikotoScraper extends BaseProvider {
       }
 
       if (ENV.DATABASE_ENABLED) {
-        try {
-          await upsertProviderContent({
+        ProviderService.saveMetadata(
+          {
             id: `${Prefix.ANIKOTO}:${slug}`,
-            contentId: null,
             provider: this.name,
             externalId: slug,
             title: watch.title,
@@ -1160,19 +1162,14 @@ export class AnikotoScraper extends BaseProvider {
             type: watch.type,
             image: watch.poster ?? null,
             ttl: TTL_MS.provider,
-          });
-        } catch (error) {
-          handleError(
-            error,
-            this.logger,
-            `Failed provider_content sync (${Prefix.ANIKOTO}:${slug})`,
-          );
-        }
+          },
+          null,
+        );
       }
 
       return meta;
     } catch (error) {
-      handleError(error, this.logger, `Meta failed (${slug})`);
+      handleProviderError(error, this.logger, `Meta failed (${slug})`);
       return null;
     }
   }
@@ -1186,9 +1183,6 @@ export class AnikotoScraper extends BaseProvider {
       if (!slug) return [];
       const episode = content.episode ?? 1;
       const season = content.season ?? 1;
-      const streamKey = `streams:${content.type}:${this.name}:${slug}:${season}:${episode}:${config.info}`;
-      const cached: Stream[] | null = cache.get(streamKey);
-      if (cached) return cached;
 
       this.logger.log(`Stream | ${content.title} ${slug} ${episode}`);
       const embeds = await this.resolveEpisode(slug, episode);
@@ -1253,13 +1247,14 @@ export class AnikotoScraper extends BaseProvider {
         }
       }
 
-      if (streams.length > 0 && !streams.some((s) => !s.url)) {
-        cache.set(streamKey, streams, TTL_MS.stream);
-      }
       this.logger.log(`Streams found: ${streams.length}`);
       return streams;
     } catch (error) {
-      handleError(error, this.logger, `Streams failed (${content.title})`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Streams failed (${content.title})`,
+      );
       return [];
     }
   }
@@ -1269,9 +1264,6 @@ export class AnikotoScraper extends BaseProvider {
       const slug = await this.resolveSlug(content);
       if (!slug) return [];
       const episode = content.episode ?? 1;
-      const subtitleKey = `subtitles:${content.type}:${this.name}:${slug}:${content.season}:${episode}`;
-      const cached: Subtitle[] | null = cache.get(subtitleKey);
-      if (cached) return cached;
 
       const embeds = await this.resolveEpisode(slug, episode);
       if (embeds.length === 0) return [];
@@ -1299,12 +1291,13 @@ export class AnikotoScraper extends BaseProvider {
         }
       }
 
-      if (subtitles.length > 0) {
-        cache.set(subtitleKey, subtitles, TTL_MS.stream);
-      }
       return subtitles;
     } catch (error) {
-      handleError(error, this.logger, `Subtitles failed (${content.title})`);
+      handleProviderError(
+        error,
+        this.logger,
+        `Subtitles failed (${content.title})`,
+      );
       return [];
     }
   }
@@ -1340,11 +1333,13 @@ export class AnikotoScraper extends BaseProvider {
     const cached: AnikotoCard | null = cache.get(cacheKey);
     if (cached) return cached;
 
-    const fetchSearchCards = async (keyword: string): Promise<AnikotoCard[]> => {
+    const fetchSearchCards = async (
+      keyword: string,
+    ): Promise<AnikotoCard[] | null> => {
       const params = new URLSearchParams({ keyword, page: "1" });
       const url = `${this.baseUrl}/search?${params.toString()}`;
       const html = await this.getHtml(url);
-      if (!html) return [];
+      if (!html) return null;
       const $ = cheerio.load(html);
       const main = $(".ani.items").first();
       return filterCardsByType(
@@ -1358,6 +1353,7 @@ export class AnikotoScraper extends BaseProvider {
 
     try {
       const cards = await fetchSearchCards(search);
+      if (!cards) return null;
       let matched = matchAnikotoCard(
         cards,
         title,
@@ -1370,6 +1366,7 @@ export class AnikotoScraper extends BaseProvider {
         const seasonCards = await fetchSearchCards(
           `${search} Season ${effectiveSeason}`,
         );
+        if (!seasonCards) return null;
         if (seasonCards.length > 0) {
           matched = matchAnikotoCard(
             seasonCards,
@@ -1383,6 +1380,8 @@ export class AnikotoScraper extends BaseProvider {
 
       if (matched) {
         cache.set(cacheKey, matched, TTL_MS.provider);
+      } else {
+        confirmedMiss();
       }
       return matched;
     } catch (error) {
@@ -1403,32 +1402,22 @@ export class AnikotoScraper extends BaseProvider {
     return card?.slug ?? null;
   }
 
-  private async toPreview(
+  private toInput(
     card: AnikotoCard,
     type: ContentType,
-    config: UserConfig,
-    saveToDb = true,
-  ): Promise<MetaPreview> {
-    const tmdbDetail = await tmdb.searchDetail(
-      card.title,
+    saveToDb: boolean,
+  ): CatalogInput {
+    return {
+      provider: this.name,
+      externalId: card.slug,
+      prefix: Prefix.ANIKOTO,
+      title: card.title,
       type,
-      card.year,
-    );
-    return ProviderService.buildCatalogPreview(
-      {
-        provider: this.name,
-        externalId: card.slug,
-        prefix: Prefix.ANIKOTO,
-        title: card.title,
-        type,
-        sitePoster: card.poster ?? "",
-        ...(card.year !== undefined ? { year: card.year } : {}),
-        tmdbDetail,
-        saveToDb,
-        includeBackground: Boolean(card.poster),
-      },
-      config,
-    );
+      sitePoster: card.poster ?? "",
+      ...(card.year !== undefined ? { year: card.year } : {}),
+      saveToDb,
+      includeBackground: Boolean(card.poster),
+    };
   }
 
   private toMetaVideo(watch: AnikotoWatch, episode: AnikotoEpisode): MetaVideo {

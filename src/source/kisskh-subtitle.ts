@@ -2,6 +2,8 @@ import { AxiosRequestConfig } from "axios";
 import crypto from "node:crypto";
 import { axiosGet } from "../utils/axios.js";
 import { cache } from "../utils/cache.js";
+import { createSingleflight } from "../utils/concurrency.js";
+import { hashSHA256 } from "../utils/crypto.js";
 import { ENV } from "../utils/env.js";
 import { formatError, Logger, sanitizeUrl } from "../utils/logger.js";
 import { getProxyUrl } from "../utils/proxy/proxy.js";
@@ -82,6 +84,8 @@ function detectFormat(url: string): "txt" | "txt1" | "default" {
   return "default";
 }
 
+const loadOnce = createSingleflight();
+
 export async function getSetDecryptedSubtitle(
   subtitleUrl: string,
 ): Promise<string | null> {
@@ -89,48 +93,51 @@ export async function getSetDecryptedSubtitle(
     return null;
   }
 
-  const decryptSubKey = `decrypt_sub:${subtitleUrl}`;
+  const decryptSubKey = `subtitles:body:${hashSHA256(subtitleUrl)}`;
   const cached: string | null = cache.get(decryptSubKey);
   if (cached !== null) {
     return cached;
   }
 
-  try {
-    const proxiedUrl = getProxyUrl(subtitleUrl);
-    const config: AxiosRequestConfig = {
-      responseType: "text",
-      timeout: 20000,
-      maxRedirects: 0,
-      maxContentLength: 2 * 1024 * 1024,
-    };
+  return loadOnce(decryptSubKey, async () => {
+    try {
+      const proxiedUrl = getProxyUrl(subtitleUrl);
+      const config: AxiosRequestConfig = {
+        responseType: "text",
+        timeout: 20000,
+        maxRedirects: 0,
+        maxContentLength: 2 * 1024 * 1024,
+      };
 
-    let encryptedData: string | null = null;
-    const preferProxy = ENV.PROXY_KISSKH_SUBTITLE && proxiedUrl !== subtitleUrl;
-    if (preferProxy) {
-      encryptedData = await axiosGet<string>(proxiedUrl, config);
-    } else {
-      try {
-        encryptedData = await axiosGet<string>(subtitleUrl, config);
-      } catch {
-        encryptedData = null;
-      }
-      if (!encryptedData && proxiedUrl !== subtitleUrl) {
+      let encryptedData: string | null = null;
+      const preferProxy =
+        ENV.PROXY_KISSKH_SUBTITLE && proxiedUrl !== subtitleUrl;
+      if (preferProxy) {
         encryptedData = await axiosGet<string>(proxiedUrl, config);
+      } else {
+        try {
+          encryptedData = await axiosGet<string>(subtitleUrl, config);
+        } catch {
+          encryptedData = null;
+        }
+        if (!encryptedData && proxiedUrl !== subtitleUrl) {
+          encryptedData = await axiosGet<string>(proxiedUrl, config);
+        }
       }
-    }
-    if (!encryptedData) return null;
+      if (!encryptedData) return null;
 
-    // Detect format from the original subtitle URL, not the proxied URL
-    const format = detectFormat(subtitleUrl);
-    const { key, iv } = DECRYPT_KEYS[format];
-    logger.log(`Decrypt | ${sanitizeUrl(subtitleUrl)}`);
-    const decrypted = decrypt(encryptedData, key, iv);
-    cache.set(decryptSubKey, decrypted);
-    return decrypted;
-  } catch (error) {
-    logger.warn(
-      `Failed to decrypt | ${sanitizeUrl(subtitleUrl)} | ${formatError(error)}`,
-    );
-    return null;
-  }
+      // Detect format from the original subtitle URL, not the proxied URL
+      const format = detectFormat(subtitleUrl);
+      const { key, iv } = DECRYPT_KEYS[format];
+      logger.log(`Decrypt | ${sanitizeUrl(subtitleUrl)}`);
+      const decrypted = decrypt(encryptedData, key, iv);
+      cache.set(decryptSubKey, decrypted);
+      return decrypted;
+    } catch (error) {
+      logger.warn(
+        `Failed to decrypt | ${sanitizeUrl(subtitleUrl)} | ${formatError(error)}`,
+      );
+      return null;
+    }
+  });
 }

@@ -1,15 +1,13 @@
 import { cache, TTL_MS } from "../cache.js";
 import { createSemaphore, createSingleflight } from "../concurrency.js";
 import { hashSHA256 } from "../crypto.js";
+import { recordFailure } from "../operation.js";
 import { ENV } from "../env.js";
 import { FlareSolverrError } from "../error.js";
 import { formatError, Logger, sanitizeUrl } from "../logger.js";
 
 export type CMD =
-  | "request.get"
-  | "request.post"
-  | "sessions.create"
-  | "sessions.destroy";
+  "request.get" | "request.post" | "sessions.create" | "sessions.destroy";
 
 export type CookieSameSite = "Strict" | "Lax" | "None";
 export type CookiePriority = "Low" | "Medium" | "High";
@@ -93,12 +91,20 @@ async function requestFlareSolverr(
       const result = await sendFlareSolverr(payload);
       const status = result.solution?.status ?? 0;
       if (!result.solution?.response || status < 200 || status >= 300) {
+        recordFailure(
+          status === 429
+            ? "limited"
+            : status < 500 && status > 0
+              ? "unavailable"
+              : "failed",
+        );
         return null;
       }
 
       cache.set(cacheKey, result, TTL_MS.stream);
       return result;
     } catch (error) {
+      recordFailure("failed");
       logger.error(
         `FlareSolverr request failed | ${sanitizeUrl(url)} | ${formatError(error)}`,
       );

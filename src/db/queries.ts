@@ -43,14 +43,14 @@ function buildContentRow(
     id,
     title: contentData.title,
     altTitle: contentData.altTitle || null,
-    overview: contentData.overview ?? null,
+    overview: contentData.overview || null,
     year: normalizeYear(contentData.year),
     type: contentData.type,
     imdbId: contentData.imdbId?.toString() || null,
     tmdbId: contentData.tmdbId?.toString() || null,
     tvdbId: contentData.tvdbId?.toString() || null,
-    poster: contentData.thumbnail ?? null,
-    background: contentData.background ?? contentData.thumbnail ?? null,
+    poster: contentData.thumbnail || null,
+    background: contentData.background || null,
     logo: contentData.logo || null,
     genres: null,
     ttl: Math.floor(ttlMs),
@@ -102,45 +102,109 @@ export async function upsertContentByTmdb(
   contentData: ContentDetail,
   ttlMs: number,
 ): Promise<string | null> {
-  if (!primaryDb) return null;
-  const tmdbId = contentData.tmdbId?.toString() || contentData.id;
-  if (!tmdbId) return null;
+  const [saved] = await upsertContentsByTmdb([contentData], ttlMs);
+  return saved?.id ?? null;
+}
 
-  const numericTmdb = Number(tmdbId);
-  const contentInput: ContentDetail =
-    Number.isFinite(numericTmdb) && numericTmdb > 0
-      ? { ...contentData, tmdbId: numericTmdb }
-      : contentData;
-  const row = buildContentRow(uuidv7(), contentInput, ttlMs);
-  row.tmdbId = tmdbId;
+export async function upsertContentsByTmdb(
+  details: ContentDetail[],
+  ttlMs: number,
+) {
+  const saved: { id: string; tmdbId: string | null; type: ContentType }[] = [];
+  if (!primaryDb || !details.length) return saved;
+  const rows = details.flatMap((detail) => {
+    const tmdbId = detail.tmdbId ?? Number(detail.id);
+    if (!Number.isSafeInteger(tmdbId) || tmdbId <= 0) return [];
+    return [buildContentRow(uuidv7(), { ...detail, tmdbId }, ttlMs)];
+  });
+  const distinct = dedupeByKey(rows, (row) => `${row.type}:${row.tmdbId}`);
+  const upsertBatch = (batch: EContentInsert[]) =>
+    primaryDb!
+      .insert(content)
+      .values(batch)
+      .onConflictDoUpdate({
+        target: [content.tmdbId, content.type],
+        set: {
+          ...buildExcludedSet({
+            title: content.title,
+            year: content.year,
+            ttl: content.ttl,
+          }),
+          ...buildCoalesceExcludedSet({
+            altTitle: content.altTitle,
+            overview: content.overview,
+            imdbId: content.imdbId,
+            tvdbId: content.tvdbId,
+            poster: content.poster,
+            background: content.background,
+            logo: content.logo,
+            genres: content.genres,
+          }),
+        },
+      })
+      .returning({
+        id: content.id,
+        tmdbId: content.tmdbId,
+        type: content.type,
+      });
 
-  const [saved] = await primaryDb
-    .insert(content)
-    .values(row)
-    .onConflictDoUpdate({
-      target: [content.tmdbId, content.type],
-      set: {
-        ...buildExcludedSet({
-          title: content.title,
-          year: content.year,
-          ttl: content.ttl,
-        }),
-        ...buildCoalesceExcludedSet({
-          altTitle: content.altTitle,
-          overview: content.overview,
-          imdbId: content.imdbId,
-          tvdbId: content.tvdbId,
-          poster: content.poster,
-          background: content.background,
-          logo: content.logo,
-          genres: content.genres,
-        }),
+  for (const batch of chunkArray(distinct, BATCH_SIZE)) {
+    try {
+      saved.push(...(await upsertBatch(batch)));
+    } catch (error) {
+      const code =
+        (error as { code?: string; cause?: { code?: string } })?.code ??
+        (error as { cause?: { code?: string } })?.cause?.code;
+      if (batch.length <= 1 || code !== "23505") throw error;
+      for (const row of batch) {
+        try {
+          saved.push(...(await upsertBatch([row])));
+        } catch (rowError) {
+          handleError(
+            rowError,
+            dbLogger,
+            `Failed to upsert content ${row.title}`,
+          );
+        }
+      }
+    }
+  }
+  return saved;
+}
+
+export function isFresh(row: { updatedAt: Date; ttl: number | null }) {
+  return row.ttl === null || row.updatedAt.getTime() + row.ttl > Date.now();
+}
+
+export async function getCatalogMappings(ids: string[]) {
+  if (!db || !ids.length) return [];
+  return db
+    .select({
+      provider: {
+        id: providerContent.id,
+        title: providerContent.title,
+        year: providerContent.year,
+        type: providerContent.type,
+        ttl: providerContent.ttl,
+        updatedAt: providerContent.updatedAt,
+      },
+      parent: {
+        id: content.id,
+        type: content.type,
+        tmdbId: content.tmdbId,
+        imdbId: content.imdbId,
+        tvdbId: content.tvdbId,
+        title: content.title,
+        altTitle: content.altTitle,
+        year: content.year,
+        poster: content.poster,
+        ttl: content.ttl,
+        updatedAt: content.updatedAt,
       },
     })
-    .returning({ id: content.id });
-
-  dbLogger.debug(`Upserted content by TMDB ${contentData.title}`);
-  return saved?.id ?? null;
+    .from(providerContent)
+    .leftJoin(content, eq(content.id, providerContent.contentId))
+    .where(inArray(providerContent.id, ids));
 }
 
 export async function getContentByTmdb(
@@ -173,12 +237,19 @@ export async function getProviderContentsById(providerContentId: string) {
       externalId: true,
       title: true,
       year: true,
+      type: true,
+      ttl: true,
+      updatedAt: true,
     },
     with: {
       content: {
         columns: {
           id: true,
           title: true,
+          altTitle: true,
+          type: true,
+          ttl: true,
+          updatedAt: true,
           year: true,
           imdbId: true,
           tmdbId: true,
@@ -196,7 +267,8 @@ export async function getProviderContentsById(providerContentId: string) {
       },
     },
   });
-  return pc;
+  if (!pc || !isFresh(pc)) return;
+  return pc.content && !isFresh(pc.content) ? { ...pc, content: null } : pc;
 }
 
 export async function getContentJoinProviderById(
@@ -216,7 +288,7 @@ export async function getContentJoinProviderById(
   }
   if (orFilters.length === 0) return;
 
-  return db.query.content.findFirst({
+  const match = await db.query.content.findFirst({
     where: {
       type,
       OR: orFilters,
@@ -224,6 +296,9 @@ export async function getContentJoinProviderById(
     columns: {
       id: true,
       title: true,
+      altTitle: true,
+      ttl: true,
+      updatedAt: true,
       year: true,
       imdbId: true,
       tmdbId: true,
@@ -239,6 +314,7 @@ export async function getContentJoinProviderById(
       },
     },
   });
+  return match && isFresh(match) ? match : undefined;
 }
 
 // PROVIDER_CONTENT
@@ -248,9 +324,7 @@ export async function upsertProviderContent(
   await upsertProviderContents([providerContentData]);
 }
 
-export async function upsertProviderContents(
-  rows: ProviderContentInsert[],
-) {
+export async function upsertProviderContents(rows: ProviderContentInsert[]) {
   if (!primaryDb || rows.length === 0) return;
   const deduped = dedupeByKey(rows, (r) => r.id).map((row) => ({
     ...row,

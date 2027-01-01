@@ -128,6 +128,8 @@ const envSchema = z.object({
   ),
   // Cache warming
   WARM_CACHE: booleanEnv(true),
+  TMDB_CONCURRENCY: numberEnv(5, 1, 32),
+  CATALOG_LAZY_ENRICHMENT: booleanEnv(true),
   // Rate limit
   CATALOG_WINDOW_MINUTES: numberEnv(10, 1),
   CATALOG_REQUEST_LIMIT: numberEnv(20, 1),
