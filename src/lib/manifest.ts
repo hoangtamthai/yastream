@@ -51,6 +51,7 @@ export enum Prefix {
   ONETOUCHTV = "onetouchtv",
   ASIANTV = "asiantv",
   KISSBAE = "kissbae",
+  ANIKOTO = "anikoto",
   MKVDRAMA = "mkvdrama",
 }
 
@@ -72,6 +73,10 @@ const defaultCatalogs = [
   `${Prefix.KISSBAE}.series.Korean`,
   `${Prefix.KISSBAE}.series.Search`,
   `${Prefix.KISSBAE}.movie.Search`,
+
+  `${Prefix.ANIKOTO}.series.Latest`,
+  `${Prefix.ANIKOTO}.series.Search`,
+  `${Prefix.ANIKOTO}.movie.Search`,
 ];
 
 export const defaultConfig: UserConfig = {
@@ -263,6 +268,7 @@ const baseManifest: Manifest = {
     Prefix.ONETOUCHTV,
     Prefix.ASIANTV,
     Prefix.KISSBAE,
+    Prefix.ANIKOTO,
     Prefix.MKVDRAMA,
   ],
   types: ["movie", "series"],
@@ -298,6 +304,7 @@ export function buildManifest(config?: UserConfig) {
           Prefix.ONETOUCHTV,
           Prefix.ASIANTV,
           Prefix.KISSBAE,
+          Prefix.ANIKOTO,
           Prefix.MKVDRAMA,
         ],
       };

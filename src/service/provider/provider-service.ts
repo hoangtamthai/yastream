@@ -21,7 +21,12 @@ import { ENV } from "../../utils/env.js";
 import { extractTitle, safeParseYear } from "../../utils/format.js";
 
 type ProviderIdKey =
-  "kisskhId" | "onetouchtvId" | "asiantvId" | "kissbaeId" | "mkvdramaId";
+  | "kisskhId"
+  | "onetouchtvId"
+  | "asiantvId"
+  | "kissbaeId"
+  | "anikotoId"
+  | "mkvdramaId";
 
 const PROVIDER_ID_MAPPINGS: ReadonlyArray<{
   provider: Provider;
@@ -36,6 +41,7 @@ const PROVIDER_ID_MAPPINGS: ReadonlyArray<{
   },
   { provider: Provider.ASIANTV, prefix: Prefix.ASIANTV, key: "asiantvId" },
   { provider: Provider.KISSBAE, prefix: Prefix.KISSBAE, key: "kissbaeId" },
+  { provider: Provider.ANIKOTO, prefix: Prefix.ANIKOTO, key: "anikotoId" },
   { provider: Provider.MKVDRAMA, prefix: Prefix.MKVDRAMA, key: "mkvdramaId" },
 ];
 
