@@ -5,12 +5,14 @@ export enum CountryCode {
   bg = "bg",
   bn = "bn",
   cs = "cs",
+  da = "da",
   de = "de",
   el = "el",
   en = "en",
   es = "es",
   et = "et",
   fa = "fa",
+  fi = "fi",
   fr = "fr",
   gu = "gu",
   he = "he",
@@ -40,6 +42,7 @@ export enum CountryCode {
   sk = "sk",
   sl = "sl",
   sr = "sr",
+  sv = "sv",
   ta = "ta",
   tl = "tl",
   te = "te",
@@ -58,12 +61,14 @@ const countryCodeMap: Record<CountryCode, string> = {
   bg: "bul",
   bn: "ben",
   cs: "ces",
+  da: "dan",
   de: "deu",
   el: "ell",
   en: "eng",
   es: "spa",
   et: "est",
   fa: "fas",
+  fi: "fin",
   fr: "fra",
   gu: "guj",
   he: "heb",
@@ -93,6 +98,7 @@ const countryCodeMap: Record<CountryCode, string> = {
   sk: "slk",
   sl: "slv",
   sr: "srp",
+  sv: "swe",
   ta: "tam",
   tl: "tgl",
   te: "tel",
@@ -106,4 +112,88 @@ const countryCodeMap: Record<CountryCode, string> = {
 
 export const iso639FromCountryCode = (countryCode: CountryCode) => {
   return countryCodeMap[countryCode] || "";
+};
+
+const LANGUAGE_PATTERNS: ReadonlyArray<[pattern: string, code: CountryCode]> = (
+  [
+    ["albanian", CountryCode.al],
+    ["arabic", CountryCode.ar],
+    ["bulgarian", CountryCode.bg],
+    ["bengali", CountryCode.bn],
+    ["bangla", CountryCode.bn],
+    ["czech", CountryCode.cs],
+    ["danish", CountryCode.da],
+    ["german", CountryCode.de],
+    ["greek", CountryCode.el],
+    ["english", CountryCode.en],
+    ["spanish (mexico)", CountryCode.mx],
+    ["latin america", CountryCode.es],
+    ["latino", CountryCode.es],
+    ["spanish", CountryCode.es],
+    ["estonian", CountryCode.et],
+    ["persian", CountryCode.fa],
+    ["farsi", CountryCode.fa],
+    ["finnish", CountryCode.fi],
+    ["french", CountryCode.fr],
+    ["gujarati", CountryCode.gu],
+    ["hebrew", CountryCode.he],
+    ["hindi", CountryCode.hi],
+    ["croatian", CountryCode.hr],
+    ["hungarian", CountryCode.hu],
+    ["indonesian", CountryCode.id],
+    ["italian", CountryCode.it],
+    ["japanese", CountryCode.ja],
+    ["khmer", CountryCode.km],
+    ["kannada", CountryCode.kn],
+    ["korean", CountryCode.ko],
+    ["lithuanian", CountryCode.lt],
+    ["latvian", CountryCode.lv],
+    ["malayalam", CountryCode.ml],
+    ["malay", CountryCode.ms],
+    ["burmese", CountryCode.my],
+    ["myanmar", CountryCode.my],
+    ["marathi", CountryCode.mr],
+    ["dutch", CountryCode.nl],
+    ["norwegian", CountryCode.no],
+    ["punjabi", CountryCode.pa],
+    ["polish", CountryCode.pl],
+    ["brazilian portuguese", CountryCode.pt],
+    ["portuguese", CountryCode.pt],
+    ["romanian", CountryCode.ro],
+    ["russian", CountryCode.ru],
+    ["slovak", CountryCode.sk],
+    ["slovenian", CountryCode.sl],
+    ["serbian", CountryCode.sr],
+    ["swedish", CountryCode.sv],
+    ["tamil", CountryCode.ta],
+    ["tagalog", CountryCode.tl],
+    ["filipino", CountryCode.tl],
+    ["telugu", CountryCode.te],
+    ["thai", CountryCode.th],
+    ["turkish", CountryCode.tr],
+    ["ukrainian", CountryCode.uk],
+    ["urdu", CountryCode.ur],
+    ["vietnamese", CountryCode.vi],
+    ["mandarin", CountryCode.zh],
+    ["cantonese", CountryCode.zh],
+    ["chinese", CountryCode.zh],
+    ["multi", CountryCode.multi],
+  ] as Array<[string, CountryCode]>
+).sort((a, b) => b[0].length - a[0].length);
+
+export const findCountryCodes = (value: string): CountryCode[] => {
+  const lower = value.toLowerCase();
+  const countryCodes: CountryCode[] = [];
+  let matchedText = lower;
+
+  for (const [pattern, code] of LANGUAGE_PATTERNS) {
+    if (!matchedText.includes(pattern)) continue;
+    if (!countryCodes.includes(code)) {
+      countryCodes.push(code);
+    }
+    // Remove matched substring so shorter substrings (e.g. "malay" inside "malayalam") do not also match
+    matchedText = matchedText.replaceAll(pattern, " ");
+  }
+
+  return countryCodes;
 };

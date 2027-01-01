@@ -7,6 +7,7 @@ import {
   encodeConfig,
   Prefix,
 } from "./manifest.js";
+import { Provider } from "../source/provider.js";
 
 describe("manifest config encoding", () => {
   it("round-trips custom poster config using URL-safe base64url", () => {
@@ -80,5 +81,28 @@ describe("manifest config encoding", () => {
   it("includes Prefix.MKVDRAMA in manifest idPrefixes", () => {
     const manifest = buildManifest();
     expect(manifest.idPrefixes).toContain(Prefix.MKVDRAMA);
+  });
+
+  it("includes Anikoto prefix, default catalogs, and meta idPrefixes when enabled", () => {
+    const defaultManifest = buildManifest();
+    expect(defaultManifest.idPrefixes).toContain(Prefix.ANIKOTO);
+
+    const cfg = cloneDefaultConfig();
+    cfg.catalog = [Provider.ANIKOTO];
+    cfg.meta = true;
+    const manifest = buildManifest(cfg);
+    const catalogIds = manifest.catalogs.map((c) => c.id);
+    expect(catalogIds).toContain("anikoto.series.Latest");
+    expect(catalogIds).toContain("anikoto.series.Search");
+    expect(catalogIds).toContain("anikoto.movie.Search");
+
+    const metaResource = manifest.resources.find(
+      (r) => typeof r === "object" && r.name === "meta",
+    );
+    expect(
+      metaResource && typeof metaResource === "object"
+        ? metaResource.idPrefixes
+        : [],
+    ).toContain(Prefix.ANIKOTO);
   });
 });
