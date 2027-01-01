@@ -29,14 +29,7 @@ export function extractHeaderInfo(c: Context) {
   } else if (ENV.TRUST_PROXY === "xff") {
     const xffHeader = c.req.header("x-forwarded-for");
     if (xffHeader) {
-      const parts = xffHeader.split(",");
-      for (let i = parts.length - 1; i >= 0; i--) {
-        const candidate = parts[i]?.trim();
-        if (candidate && isIP(candidate) !== 0) {
-          ip = candidate;
-          break;
-        }
-      }
+      ip = xffHeader
     }
   }
 
