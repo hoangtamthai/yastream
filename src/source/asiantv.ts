@@ -21,7 +21,6 @@ import { ASIANTV_ORIGIN } from "../utils/constant.js";
 import { handleProviderError } from "../utils/error.js";
 import { formatStreamTitle, safeParseYear } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
-import { probeStreamInfo } from "../utils/info.js";
 import { ContentDetail } from "./meta.js";
 import { BaseProvider, DeferCatalog } from "./provider.js";
 
@@ -191,7 +190,7 @@ export class AsiantvScraper extends BaseProvider {
 
   async getStreams(
     content: ContentDetail,
-    config: UserConfig,
+    _config: UserConfig,
   ): Promise<Stream[]> {
     const { title, type, year, season, episode, altTitle } = content;
     try {
@@ -255,38 +254,25 @@ export class AsiantvScraper extends BaseProvider {
         });
       }
 
-      const settled = await Promise.allSettled(
-        uniqueMirrors.map(async ({ server, mirror, index }) => {
-          const info = config.info
-            ? await probeStreamInfo(mirror.videourl)
-            : undefined;
-          const formatTitle = formatStreamTitle(
-            title,
-            year,
-            type === "movie" ? undefined : season,
-            episode,
-            info,
-          );
-          const stream: Stream = {
-            url: mirror.videourl,
-            name: this.displayName,
-            description: `${formatTitle}\n${server.langName} | ${mirror.name}`,
-            behaviorHints: {
-              notWebReady: true,
-              bingeGroup: `${this.name}-${server.langName}-${index}`,
-              filename: `${formatTitle}-${this.name}`,
-            },
-          };
-          return stream;
-        }),
-      );
-      if (settled.some((result) => result.status === "rejected"))
-        markIncomplete();
-      const streams = settled
-        .filter(
-          (r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled",
-        )
-        .map((r) => r.value);
+      const streams = uniqueMirrors.map(({ server, mirror, index }) => {
+        const formatTitle = formatStreamTitle(
+          title,
+          year,
+          type === "movie" ? undefined : season,
+          episode,
+        );
+        const stream: Stream = {
+          url: mirror.videourl,
+          name: this.displayName,
+          description: `${formatTitle}\n${server.langName} | ${mirror.name}`,
+          behaviorHints: {
+            notWebReady: true,
+            bingeGroup: `${this.name}-${server.langName}-${index}`,
+            filename: `${formatTitle}-${this.name}`,
+          },
+        };
+        return stream;
+      });
 
       return streams;
     } catch (error) {

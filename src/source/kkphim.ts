@@ -3,9 +3,8 @@ import { UserConfig } from "../lib/manifest.js";
 import { axiosGet } from "../utils/axios.js";
 import { handleProviderError } from "../utils/error.js";
 import { formatStreamTitle } from "../utils/format.js";
-import { limitValidity, markIncomplete } from "../utils/operation.js";
+import { limitValidity } from "../utils/operation.js";
 import { urlExpiry } from "../utils/url-validation.js";
-import { probeStreamInfo } from "../utils/info.js";
 import { CountryCode, iso639FromCountryCode } from "../utils/language.js";
 import { getMediaflowproxyM3u8Url } from "../utils/mediaflowproxy.js";
 import { ContentDetail } from "./meta.js";
@@ -61,46 +60,33 @@ export class KkphimScraper extends PhimBaseProvider {
       if (episodeEntries.length === 0) return [];
 
       const name = data.movie?.name || title;
-      const settled = await Promise.allSettled(
-        episodeEntries.map(async ({ item, index, serverName }) => {
-          const link = item.link_m3u8;
-          limitValidity(urlExpiry(link));
-          // Probe original upstream URL instead of user-supplied MediaFlowProxy URL
-          const info = config.info ? await probeStreamInfo(link) : undefined;
-          const proxyLink = getMediaflowproxyM3u8Url(link, config);
-          const label =
-            serverName ||
-            ["Phụ đề", "Thuyết Minh"][index] ||
-            `Server ${index + 1}`;
-          const formatTitle = formatStreamTitle(
-            `${name} | ${label}`,
-            year,
-            season,
-            episode,
-            info,
-          );
-          const stream: Stream = {
-            name: this.displayName,
-            description: formatTitle,
-            url: proxyLink,
-            behaviorHints: {
-              countryWhitelist: [iso639FromCountryCode(CountryCode.vi)],
-              notWebReady: true,
-              bingeGroup: `${this.displayName}-${index}`,
-              filename: `${formatTitle}-${this.name}`,
-            },
-          };
-          return stream;
-        }),
-      );
-
-      if (settled.some((result) => result.status === "rejected"))
-        markIncomplete();
-      const streams = settled
-        .filter(
-          (r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled",
-        )
-        .map((r) => r.value);
+      const streams = episodeEntries.map(({ item, index, serverName }) => {
+        const link = item.link_m3u8;
+        limitValidity(urlExpiry(link));
+        const proxyLink = getMediaflowproxyM3u8Url(link, config);
+        const label =
+          serverName ||
+          ["Phụ đề", "Thuyết Minh"][index] ||
+          `Server ${index + 1}`;
+        const formatTitle = formatStreamTitle(
+          `${name} | ${label}`,
+          year,
+          season,
+          episode,
+        );
+        const stream: Stream = {
+          name: this.displayName,
+          description: formatTitle,
+          url: proxyLink,
+          behaviorHints: {
+            countryWhitelist: [iso639FromCountryCode(CountryCode.vi)],
+            notWebReady: true,
+            bingeGroup: `${this.displayName}-${index}`,
+            filename: `${formatTitle}-${this.name}`,
+          },
+        };
+        return stream;
+      });
 
       return streams;
     } catch (error) {

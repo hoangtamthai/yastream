@@ -3,10 +3,22 @@ import { getHosterFromUrl, Hoster, isHosterUrl } from "./hoster.js";
 import {
   filterPixeldrainUrls,
   getPixeldrainDownloadUrl,
+  getPixeldrainFileId,
+  getPixeldrainInfoUrl,
 } from "./pixeldrain.js";
 
 describe("Pixeldrain Hoster", () => {
-  it("converts a pixeldrain share URL to its direct API file URL", () => {
+  it("converts a pixeldrain share URL to its direct API file and info URLs", () => {
+    expect(getPixeldrainFileId("https://pixeldrain.com/u/wimmXq88")).toBe(
+      "wimmXq88",
+    );
+    expect(
+      getPixeldrainFileId("https://pixeldrain.com/api/file/wimmXq88/"),
+    ).toBe("wimmXq88");
+    expect(getPixeldrainFileId("https://evil.example/u/wimmXq88")).toBeNull();
+    expect(getPixeldrainInfoUrl("https://pixeldrain.com/u/wimmXq88")).toBe(
+      "https://pixeldrain.com/api/file/wimmXq88/info",
+    );
     expect(getPixeldrainDownloadUrl("https://pixeldrain.com/u/wimmXq88")).toBe(
       "https://pixeldrain.com/api/file/wimmXq88",
     );

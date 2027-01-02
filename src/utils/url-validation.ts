@@ -53,6 +53,28 @@ export function matchesHost(url: string, host: string): boolean {
   }
 }
 
+/**
+ * Unwraps Yastream-generated MediaFlowProxy URLs back to their upstream URL.
+ */
+export function unwrapMediaflowUrl(url: string): string {
+  if (!url || !url.includes("?")) return url;
+  try {
+    const source = new URL(url);
+    if (
+      source.pathname.endsWith("/proxy/hls/manifest.m3u8") ||
+      source.pathname.endsWith("/proxy/transcode/playlist.m3u8")
+    ) {
+      const wrapped = source.searchParams.get("d");
+      if (wrapped && HTTP_SCHEME_RE.test(wrapped)) {
+        return wrapped;
+      }
+    }
+  } catch {
+    // Relative or opaque link.
+  }
+  return url;
+}
+
 // Recognize explicit Unix timestamps only. An opaque token or relative time
 // must not be interpreted as an already expired link.
 export function urlExpiry(url: string) {
@@ -65,13 +87,11 @@ export function urlExpiry(url: string) {
     let wrapped: string | null = null;
     if (source.pathname.startsWith("/subtitle/")) {
       wrapped = decodeURIComponent(source.pathname.slice("/subtitle/".length));
-    } else if (
-      source.pathname.endsWith("/proxy/hls/manifest.m3u8") ||
-      source.pathname.endsWith("/proxy/transcode/playlist.m3u8")
-    ) {
-      wrapped = source.searchParams.get("d");
+    } else {
+      const unwrapped = unwrapMediaflowUrl(url);
+      if (unwrapped !== url) wrapped = unwrapped;
     }
-    if (wrapped && /^https?:\/\//i.test(wrapped)) source = new URL(wrapped);
+    if (wrapped && HTTP_SCHEME_RE.test(wrapped)) source = new URL(wrapped);
     const params = source.searchParams;
     const raw =
       params.get("expires") ??

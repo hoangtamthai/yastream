@@ -32,6 +32,7 @@ const families = new Set([
   "head",
   "tmdb",
   "probe",
+  "validate",
   "provider",
   "mapping",
   "poster",

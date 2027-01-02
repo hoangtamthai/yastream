@@ -6,6 +6,21 @@ const SORTED_MATCH_IGNORES = [...ENV.MATCH_IGNORES]
   .filter(Boolean)
   .sort((a, b) => b.length - a.length);
 
+export function formatStreamInfo(info?: StreamInfo): string {
+  if (!info) return "";
+  const displayHours = info.hours ? `${info.hours} hours` : "";
+  const displayMinutes = info.minutes ? `${info.minutes} minutes` : "";
+  const displayTime = `${displayHours} ${displayMinutes}`.trim();
+  const sizeParts = [
+    info.size ? `${info.size.toFixed(2)} GB` : "",
+    info.resolution ? toQuality(info.resolution) : "",
+  ].filter(Boolean);
+  const displaySizeResolution = sizeParts.join(" | ");
+  return [displayTime, displaySizeResolution]
+    .filter((item) => item.trim().length > 0)
+    .join("\n");
+}
+
 export function formatStreamTitle(
   title: string,
   year?: number,
@@ -20,22 +35,14 @@ export function formatStreamTitle(
       : `${title} ${year}`;
   }
 
-  const displayHours = info?.hours ? `${info.hours} hours` : "";
-  const displayMinutes = info?.minutes ? `${info.minutes} minutes` : "";
-  const displayTime = `${displayHours} ${displayMinutes}`.trim();
-  const sizeParts = [
-    info?.size ? `${info.size.toFixed(2)} GB` : "",
-    info?.resolution ? toQuality(info.resolution) : "",
-  ].filter(Boolean);
-  const displaySizeResolution = sizeParts.join(" | ");
-
   const formatTitle =
     season !== undefined
       ? `${title} S${season.toString().padStart(2, "0")}${
           episode !== undefined ? `E${episode.toString().padStart(2, "0")}` : ""
         }`
       : titleWithYear;
-  const fullTitle = [formatTitle, displayTime, displaySizeResolution]
+  const infoText = formatStreamInfo(info);
+  const fullTitle = [formatTitle, infoText]
     .filter((item) => item.trim().length > 0)
     .join("\n");
   return info ? fullTitle : formatTitle;

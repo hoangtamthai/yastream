@@ -25,6 +25,8 @@ const {
   mockAxiosHead,
   mockGetFlareSolverr,
   mockVidboltGet,
+  mockRawAxiosGet,
+  mockRawAxiosHead,
   mockRawAxiosPost,
 } = vi.hoisted(() => ({
   mockAxiosGet: vi.fn(),
@@ -32,6 +34,8 @@ const {
   mockAxiosHead: vi.fn(),
   mockGetFlareSolverr: vi.fn(),
   mockVidboltGet: vi.fn(),
+  mockRawAxiosGet: vi.fn(),
+  mockRawAxiosHead: vi.fn(),
   mockRawAxiosPost: vi.fn(),
 }));
 
@@ -47,6 +51,8 @@ vi.mock("axios", async (importOriginal) => {
     default: {
       ...actual.default,
       create,
+      get: mockRawAxiosGet,
+      head: mockRawAxiosHead,
       post: mockRawAxiosPost,
     },
   };
@@ -121,6 +127,40 @@ let fetchSpy: ReturnType<typeof vi.spyOn> | null = null;
 
 function setupUpstreamFixtures() {
   mockAxiosHead.mockResolvedValue(true);
+
+  mockRawAxiosGet.mockImplementation(async (url: string) => {
+    const pathname = new URL(url).pathname.toLowerCase();
+    if (pathname.endsWith(".m3u8")) {
+      return {
+        status: 200,
+        data: Buffer.from("#EXTM3U\n#EXTINF:5,\nseg-1.ts\n"),
+        headers: { "content-type": "application/vnd.apple.mpegurl" },
+      };
+    }
+    if (pathname.endsWith(".mpd")) {
+      return {
+        status: 200,
+        data: Buffer.from('<?xml version="1.0"?><MPD></MPD>'),
+        headers: { "content-type": "application/dash+xml" },
+      };
+    }
+    if (pathname.endsWith(".mp4")) {
+      return {
+        status: 206,
+        data: Buffer.alloc(64),
+        headers: {
+          "content-type": "video/mp4",
+          "content-range": "bytes 0-63/90000",
+        },
+      };
+    }
+    throw new Error(`Unexpected raw axios.get: ${url}`);
+  });
+
+  mockRawAxiosHead.mockResolvedValue({
+    status: 200,
+    headers: { "content-type": "video/mp4", "content-length": "90000" },
+  });
 
   mockRawAxiosPost.mockImplementation(async (url: string) => {
     if (url.includes("api4.thetvdb.com/v4/login")) {
@@ -1096,6 +1136,25 @@ describe("Stremio Addon E2E — All Providers", () => {
       expect(encryptedSubRes.status).toBe(200);
       expect(await encryptedSubRes.text()).toContain("Hello");
     });
+
+    it("drops dead live stream links instead of returning them to the user", async () => {
+      mockRawAxiosGet.mockResolvedValueOnce({
+        status: 200,
+        data: Buffer.from("<html>Gone</html>"),
+        headers: { "content-type": "text/html" },
+      });
+      const enc = makeEncodedConfig({
+        catalog: [Provider.KISSKH],
+        stream: [Provider.KISSKH],
+        info: false,
+      });
+
+      const stream = await stremioJson(
+        `/${enc}/stream/series/kisskh:9001:1:1.json`,
+      );
+      expect(stream.status).toBe(200);
+      expect(stream.body.streams).toEqual([]);
+    });
   });
 
   describe("Provider: OneTouchTV", () => {
@@ -1404,6 +1463,70 @@ describe("Stremio Addon E2E — All Providers", () => {
       expect(stream.body.streams[2].url).toBe(
         "https://cdn.kkphim.example/alt/ep1.m3u8",
       );
+    });
+
+    it("filters out dead stream links while returning working mirrors", async () => {
+      const baseGet = mockRawAxiosGet.getMockImplementation()!;
+      mockRawAxiosGet.mockImplementation(async (url: string) => {
+        if (url.includes("/dub/ep1.m3u8")) {
+          return {
+            status: 200,
+            data: Buffer.from("<html>404 Not Found</html>"),
+            headers: { "content-type": "text/html" },
+          };
+        }
+        return baseGet(url);
+      });
+
+      const enc = makeEncodedConfig({
+        catalog: [],
+        stream: [Provider.KKPHIM],
+        info: false,
+      });
+
+      const stream = await stremioJson(
+        `/${enc}/stream/series/tt10919420:1:1.json`,
+      );
+      expect(stream.status).toBe(200);
+      expect(stream.body.streams.map((s: { url: string }) => s.url)).toEqual([
+        "https://cdn.kkphim.example/sub/ep1.m3u8",
+        "https://cdn.kkphim.example/alt/ep1.m3u8",
+      ]);
+    });
+
+    it("enriches working streams centrally when config.info is enabled without probing dead links", async () => {
+      mockRawAxiosGet.mockImplementation(async (url: string) => {
+        if (url.includes("/sub/ep1.m3u8")) {
+          return {
+            status: 200,
+            data: Buffer.from(
+              "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080\n1080.m3u8\n",
+            ),
+            headers: { "content-type": "application/vnd.apple.mpegurl" },
+          };
+        }
+        return {
+          status: 200,
+          data: Buffer.from("<html>404</html>"),
+          headers: { "content-type": "text/html" },
+        };
+      });
+
+      const enc = makeEncodedConfig({
+        catalog: [],
+        stream: [Provider.KKPHIM],
+        info: true,
+      });
+
+      const stream = await stremioJson(
+        `/${enc}/stream/series/tt10919420:1:1.json`,
+      );
+      expect(stream.status).toBe(200);
+      expect(stream.body.streams).toHaveLength(1);
+      expect(stream.body.streams[0].url).toBe(
+        "https://cdn.kkphim.example/sub/ep1.m3u8",
+      );
+      expect(stream.body.streams[0].description).toContain("1080p");
     });
   });
 

@@ -12,6 +12,11 @@ import { SubtitleInsert } from "../db/schema/subtitle.js";
 import { Prefix, UserConfig } from "../lib/manifest.js";
 import ProviderService from "../service/provider/provider-service.js";
 import SubtitleService from "../service/resource/subtitle-service.js";
+import {
+  CHECK_TIMEOUT_MS,
+  isValidHlsPlaylist,
+  markStreamVerified,
+} from "../service/resource/validate-link.js";
 import { axiosGet } from "../utils/axios.js";
 import { cache, TTL_MS } from "../utils/cache.js";
 import { buildCatalogPage } from "../service/provider/catalog.js";
@@ -32,7 +37,6 @@ import {
 import {
   headerKey,
   Playlist,
-  probeStreamInfo,
   sanitizeRequestHeaders,
 } from "../utils/info.js";
 import { CountryCode, iso639FromCountryCode } from "../utils/language.js";
@@ -393,7 +397,7 @@ export class OnetouchtvScrapper extends BaseProvider {
 
   async getStreams(
     content: ContentDetail,
-    config: UserConfig,
+    _config: UserConfig,
   ): Promise<Stream[]> {
     this.logger.log(`Stream | ${content.title} ${content.id}`);
     try {
@@ -428,15 +432,18 @@ export class OnetouchtvScrapper extends BaseProvider {
           const headers = sanitizeRequestHeaders(source.headers);
           const snapshot = await this.getFinalPlaylist(source.url, headers);
           const { url } = snapshot;
-          const info = config.info
-            ? await probeStreamInfo(url, headers, snapshot)
-            : undefined;
+          let verifiedHls = false;
+          if (snapshot.playlist !== null) {
+            if (!isValidHlsPlaylist(snapshot.playlist)) return undefined;
+            verifiedHls = true;
+          } else if (snapshot.fetchedUrl) {
+            return undefined;
+          }
           const formatTitle = formatStreamTitle(
             detail.result.title,
             year,
             season,
             episode,
-            info,
           );
           const stream: Stream = {
             url,
@@ -449,17 +456,17 @@ export class OnetouchtvScrapper extends BaseProvider {
               filename: `${formatTitle}-${this.name}`,
             },
           };
-          return stream;
+          return verifiedHls
+            ? markStreamVerified(stream, { media: snapshot })
+            : stream;
         }),
       );
 
       if (settled.some((result) => result.status === "rejected"))
         markIncomplete();
-      const streams = settled
-        .filter(
-          (r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled",
-        )
-        .map((r) => r.value);
+      const streams = settled.flatMap((result) =>
+        result.status === "fulfilled" && result.value ? [result.value] : [],
+      );
 
       return streams;
     } catch (error) {
@@ -490,6 +497,7 @@ export class OnetouchtvScrapper extends BaseProvider {
           playlistUrl,
           {
             ...(headers ? { headers } : {}),
+            timeout: CHECK_TIMEOUT_MS,
             responseType: "text",
             maxContentLength: 1024 * 1024,
             maxRedirects: 2,

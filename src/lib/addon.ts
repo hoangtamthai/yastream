@@ -25,6 +25,7 @@ import {
   RequestTiming,
   sharedResource,
 } from "../service/resource/provider-results.js";
+import { prepareWorkingStreams } from "../service/resource/validate-link.js";
 import ProviderService from "../service/provider/provider-service.js";
 import { AnikotoScraper } from "../source/anikoto.js";
 import { AsiantvScraper } from "../source/asiantv.js";
@@ -600,7 +601,10 @@ export async function buildStreamHandler(
       timing,
       () => getContent(args),
       (name, content) =>
-        providersMap.get(name)!.getStreams({ ...content }, config),
+        providersMap
+          .get(name)!
+          .getStreams({ ...content }, config)
+          .then((streams) => prepareWorkingStreams(streams, config.info)),
     );
     return { streams: items, ...policy };
   } catch (error) {

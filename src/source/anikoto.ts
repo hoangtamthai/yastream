@@ -18,6 +18,7 @@ import { token_sort_ratio } from "fuzzball";
 import { Prefix, UserConfig } from "../lib/manifest.js";
 import { buildCatalogPage, CatalogInput } from "../service/provider/catalog.js";
 import ProviderService from "../service/provider/provider-service.js";
+import { markStreamVerified } from "../service/resource/validate-link.js";
 import { axiosGet } from "../utils/axios.js";
 import { cache, TTL_MS } from "../utils/cache.js";
 import { createSingleflight } from "../utils/concurrency.js";
@@ -27,7 +28,6 @@ import { ENV } from "../utils/env.js";
 import { handleProviderError } from "../utils/error.js";
 import { extractTitle, formatStreamTitle, normalize } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
-import { probeStreamInfo } from "../utils/info.js";
 import { findCountryCodes, iso639FromCountryCode } from "../utils/language.js";
 import { confirmedMiss } from "../utils/operation.js";
 import { isSafePublicUrl } from "../utils/url-validation.js";
@@ -1176,7 +1176,7 @@ export class AnikotoScraper extends BaseProvider {
 
   async getStreams(
     content: ContentDetail,
-    config: UserConfig,
+    _config: UserConfig,
   ): Promise<Stream[]> {
     try {
       const slug = await this.resolveSlug(content);
@@ -1204,33 +1204,29 @@ export class AnikotoScraper extends BaseProvider {
         if (result?.masterUrl) {
           if (seen.has(result.masterUrl)) continue;
           seen.add(result.masterUrl);
-          const info = config.info
-            ? await probeStreamInfo(result.masterUrl, {
-                Referer: MEGAPLAY_MEDIA_REFERER,
-              })
-            : undefined;
           const description = formatStreamTitle(
             `${content.title} | ${audioLabel}`,
             content.year,
             content.type === "series" ? season : undefined,
             content.type === "series" ? episode : undefined,
-            info,
           );
-          streams.push({
-            name: this.displayName,
-            description,
-            url: result.masterUrl,
-            behaviorHints: {
-              notWebReady: true,
-              bingeGroup: `${this.displayName}-${embed.audio}`,
-              filename: `${description}-${this.name}`,
-              proxyHeaders: {
-                request: {
-                  Referer: MEGAPLAY_MEDIA_REFERER,
+          streams.push(
+            markStreamVerified({
+              name: this.displayName,
+              description,
+              url: result.masterUrl,
+              behaviorHints: {
+                notWebReady: true,
+                bingeGroup: `${this.displayName}-${embed.audio}`,
+                filename: `${description}-${this.name}`,
+                proxyHeaders: {
+                  request: {
+                    Referer: MEGAPLAY_MEDIA_REFERER,
+                  },
                 },
               },
-            },
-          });
+            }),
+          );
         } else if (isSafePublicUrl(embed.embedUrl)) {
           if (seen.has(embed.embedUrl)) continue;
           seen.add(embed.embedUrl);

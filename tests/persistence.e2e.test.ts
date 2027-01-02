@@ -1,4 +1,4 @@
-import axios from "axios";
+import axios, { AxiosError } from "axios";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as db from "../src/db/queries.js";
 import { cloneDefaultConfig, Prefix } from "../src/lib/manifest.js";
@@ -9,7 +9,9 @@ import {
 } from "../src/service/provider/catalog.js";
 import ProviderService from "../src/service/provider/provider-service.js";
 import StreamService from "../src/service/resource/stream-service.js";
+import SubtitleService from "../src/service/resource/subtitle-service.js";
 import { validateLink } from "../src/service/resource/validate-link.js";
+import * as torbox from "../src/source/debrid/torbox.js";
 import { Provider } from "../src/source/provider.js";
 import { tmdb } from "../src/source/tmdb.js";
 import { cache } from "../src/utils/cache.js";
@@ -42,10 +44,10 @@ const detail = {
 const options = { ...cloneDefaultConfig(), info: false };
 const dbEnabled = ENV.DATABASE_ENABLED;
 
-function entry(url: string, ttl = 50, age = 1000) {
+function entry(url: string, ttl = 50, age = 1000, id = "saved") {
   return {
     stream: {
-      id: "saved",
+      id,
       url,
       updatedAt: new Date(Date.now() - age),
       ttl,
@@ -284,8 +286,9 @@ describe("catalog mapping and persistence", () => {
 
 describe("saved link validation", () => {
   const url = "https://media.example/main.m3u8";
-  const request = () =>
-    StreamService.getDbStreams("kisskh:100", 1, 1, "KissKH", options);
+  const validHls = { data: Buffer.from("#EXTM3U\n#EXTINF:5,\npart.ts") };
+  const request = (cfg = options) =>
+    StreamService.getDbStreams("kisskh:100", 1, 1, "KissKH", cfg);
 
   it("allows normal provider resolution when the optional DB cache is unavailable", async () => {
     vi.spyOn(db, "getStreamsJoinProvider").mockRejectedValue(
@@ -294,54 +297,79 @@ describe("saved link validation", () => {
     expect(await request()).toEqual([]);
   });
 
-  it("uses fresh URLs with their remaining lifetime and no network call", async () => {
+  it("quick-checks fresh DB URLs, preserves remaining lifetime, and skips metadata rewrite", async () => {
     vi.spyOn(db, "getStreamsJoinProvider").mockResolvedValue([
       entry(url, 60_000),
     ]);
-    const get = vi
-      .spyOn(axios, "get")
-      .mockRejectedValue(new Error("unexpected validation"));
+    const get = vi.spyOn(axios, "get").mockResolvedValue(validHls);
+    const update = vi.spyOn(db, "updateStreamMetadata");
+    const del = vi.spyOn(db, "deleteStreams").mockResolvedValue();
     const operation: Operation = {};
-    const result = await withOperation(operation, request);
+    const result = await withOperation(operation, () => request());
     expect(result[0]?.url).toBe(url);
     expect(operation.expiresAt).toBeLessThanOrEqual(Date.now() + 59_000);
-    expect(get).not.toHaveBeenCalled();
+    expect(get).toHaveBeenCalledTimes(1);
+    await writes.whenIdle();
+    expect(update).not.toHaveBeenCalled();
+    expect(del).not.toHaveBeenCalled();
   });
 
-  it("falls back on broken, ambiguous or expired signed URLs even with info off", async () => {
+  it("removes dead and expired signed DB links even when DB TTL has not expired", async () => {
     vi.spyOn(db, "getStreamsJoinProvider").mockResolvedValue([
-      entry(url),
-      entry(url + "?expires=1000000000"),
+      entry(url, 60_000, 1000, "dead-fresh"),
+      entry(url + "?expires=1000000000", 60_000, 1000, "expired-signed"),
     ]);
     const get = vi
       .spyOn(axios, "get")
       .mockResolvedValue({ data: Buffer.from("<html>sign in</html>") });
     const update = vi.spyOn(db, "updateStreamMetadata");
+    const del = vi.spyOn(db, "deleteStreams").mockResolvedValue();
     expect(await request()).toEqual([]);
     expect(get).toHaveBeenCalledTimes(1);
+    await writes.whenIdle();
     expect(update).not.toHaveBeenCalled();
+    expect(del).toHaveBeenCalledWith(["dead-fresh", "expired-signed"]);
     expect(await validateLink("http://127.0.0.1/test.m3u8")).toBeNull();
     expect(get).toHaveBeenCalledTimes(1);
   });
 
-  it("does not mark the operation incomplete when an expired DB row sits alongside a fresh one", async () => {
+  it("hides links on transient check failures without deleting them from DB", async () => {
     vi.spyOn(db, "getStreamsJoinProvider").mockResolvedValue([
-      entry(url + "?expires=1000000000", 60_000),
-      entry(url, 60_000),
+      entry(url, 60_000, 1000, "transient-1"),
     ]);
+    vi.spyOn(axios, "get").mockRejectedValue(
+      Object.assign(new AxiosError("upstream unavailable"), {
+        response: { status: 503, headers: {} },
+      }),
+    );
+    const del = vi.spyOn(db, "deleteStreams").mockResolvedValue();
     const operation: Operation = {};
-    const result = await withOperation(operation, request);
+    expect(await withOperation(operation, () => request())).toEqual([]);
+    expect(operation.incomplete).toBe(true);
+    await writes.whenIdle();
+    expect(del).not.toHaveBeenCalled();
+  });
+
+  it("prunes an expired DB row without marking the operation incomplete when a working row exists", async () => {
+    vi.spyOn(db, "getStreamsJoinProvider").mockResolvedValue([
+      entry(url + "?expires=1000000000", 60_000, 1000, "expired-1"),
+      entry(url, 60_000, 1000, "working-1"),
+    ]);
+    vi.spyOn(axios, "get").mockResolvedValue(validHls);
+    const del = vi.spyOn(db, "deleteStreams").mockResolvedValue();
+    const operation: Operation = {};
+    const result = await withOperation(operation, () => request());
     expect(result).toHaveLength(1);
     expect(result[0]?.url).toBe(url);
     expect(operation.incomplete).toBeUndefined();
+    await writes.whenIdle();
+    expect(del).toHaveBeenCalledWith(["expired-1"]);
   });
 
   it("shares a bounded HLS check and refreshes only after success", async () => {
     vi.spyOn(db, "getStreamsJoinProvider").mockResolvedValue([entry(url)]);
     const update = vi.spyOn(db, "updateStreamMetadata").mockResolvedValue();
-    const get = vi
-      .spyOn(axios, "get")
-      .mockResolvedValue({ data: Buffer.from("#EXTM3U\n#EXTINF:5,\npart.ts") });
+    const get = vi.spyOn(axios, "get").mockResolvedValue(validHls);
     const results = await Promise.all([request(), request()]);
     expect(results.every((result) => result[0]?.url === url)).toBe(true);
     expect(get).toHaveBeenCalledTimes(1);
@@ -351,6 +379,84 @@ describe("saved link validation", () => {
     );
     await writes.whenIdle();
     expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks Pixeldrain DB links, removes dead ones, and preserves TorBox-cached links", async () => {
+    const aliveUrl = "https://pixeldrain.com/u/alive123";
+    const deadUrl = "https://pixeldrain.com/u/dead404";
+    vi.spyOn(db, "getStreamsJoinProvider").mockResolvedValue([
+      entry(aliveUrl, 60_000, 1000, "pd-alive"),
+      entry(deadUrl, 60_000, 1000, "pd-dead"),
+    ]);
+    const get = vi.spyOn(axios, "get").mockImplementation(async (target) => {
+      if (String(target).includes("/alive123/info")) {
+        return {
+          status: 200,
+          data: { success: true, id: "alive123", can_download: true },
+        };
+      }
+      throw Object.assign(new AxiosError("Not found"), {
+        response: { status: 404, headers: {} },
+      });
+    });
+    const del = vi.spyOn(db, "deleteStreams").mockResolvedValue();
+
+    const directStreams = await request();
+    expect(directStreams).toHaveLength(1);
+    expect(directStreams[0]?.url).toBe(
+      "https://pixeldrain.com/api/file/alive123",
+    );
+    await writes.whenIdle();
+    expect(del).toHaveBeenCalledWith(["pd-dead"]);
+
+    // With TorBox key: cached [TB+] link bypasses hoster check and is never deleted
+    get.mockClear();
+    del.mockClear();
+    vi.spyOn(torbox, "getCachedMap").mockResolvedValue(
+      new Map([
+        [aliveUrl, true],
+        [deadUrl, false],
+      ]),
+    );
+    const tbStreams = await request({ ...options, tbKey: "tb-secret" });
+    expect(tbStreams).toHaveLength(1);
+    expect(tbStreams[0]?.name).toContain("[TB+]");
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(get.mock.calls[0]![0]).toContain("/dead404/info");
+    await writes.whenIdle();
+    expect(del).toHaveBeenCalledWith(["pd-dead"]);
+  });
+
+  it("removes expired signed subtitle rows from DB", async () => {
+    vi.spyOn(db, "getSubtitlesJoinProvider").mockResolvedValue([
+      {
+        subtitle: {
+          id: "sub-dead",
+          url: "https://sub.example/en.vtt?expires=1000000000",
+          lang: "eng",
+          ttl: 60_000,
+          updatedAt: new Date(),
+        },
+        hasSubtitle: false,
+        provider_content: { provider: "kisskh" },
+      },
+      {
+        subtitle: {
+          id: "sub-ok",
+          url: "https://sub.example/vi.vtt",
+          lang: "vie",
+          ttl: 60_000,
+          updatedAt: new Date(),
+        },
+        hasSubtitle: false,
+        provider_content: { provider: "kisskh" },
+      },
+    ]);
+    const del = vi.spyOn(db, "deleteSubtitles").mockResolvedValue();
+    const subs = await SubtitleService.getSubtitlesFromDb("kisskh:100", 1, 1);
+    expect(subs.map((s) => s.id)).toEqual(["sub-ok"]);
+    await writes.whenIdle();
+    expect(del).toHaveBeenCalledWith(["sub-dead"]);
   });
 
   it("accepts only a bounded video byte range and checks every redirect", async () => {

@@ -15,6 +15,7 @@ import { API, SUBTITLES } from "../../utils/constant.js";
 import { limitValidity } from "../../utils/operation.js";
 import { urlExpiry } from "../../utils/url-validation.js";
 import { getOrigin } from "../../utils/domain.js";
+import { writes } from "../background/queue.js";
 
 class SubtitleService {
   static async getSubtitle(id: string) {
@@ -48,13 +49,17 @@ class SubtitleService {
 
     const now = Date.now();
     const subtitles: Subtitle[] = [];
+    const deadIds: string[] = [];
     for (const row of rows) {
+      const expiry = row.hasSubtitle ? Infinity : urlExpiry(row.subtitle.url);
+      if (expiry <= now) {
+        deadIds.push(row.subtitle.id);
+        continue;
+      }
       const ttl = row.subtitle.ttl;
       const isExpired =
         ttl !== null && row.subtitle.updatedAt.getTime() + ttl <= now;
       if (checkTTL && isExpired) continue;
-      const expiry = row.hasSubtitle ? Infinity : urlExpiry(row.subtitle.url);
-      if (checkTTL && expiry <= now) continue;
       limitValidity(
         Math.min(
           expiry,
@@ -71,6 +76,14 @@ class SubtitleService {
         lang: row.subtitle.lang,
         url,
       });
+    }
+    if (deadIds.length > 0) {
+      const uniqueDeadIds = Array.from(new Set(deadIds)).sort();
+      for (const deadId of uniqueDeadIds) {
+        cache.delete(`subtitle:service:${deadId}`);
+      }
+      const deleteKey = `delete:subtitles:${uniqueDeadIds.join(",")}`;
+      writes.enqueue("write", deleteKey, () => deleteSubtitles(uniqueDeadIds));
     }
     return subtitles;
   }

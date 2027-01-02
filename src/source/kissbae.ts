@@ -27,7 +27,6 @@ import { KISSBAE_ORIGIN, VIDBOLT_ORIGIN } from "../utils/constant.js";
 import { handleProviderError } from "../utils/error.js";
 import { formatStreamTitle, safeParseYear } from "../utils/format.js";
 import { matchTitle } from "../utils/fuse.js";
-import { probeStreamInfo } from "../utils/info.js";
 import { ContentDetail } from "./meta.js";
 import { BaseProvider, DeferCatalog } from "./provider.js";
 
@@ -293,7 +292,7 @@ export class KissbaeScraper extends BaseProvider {
 
   async getStreams(
     content: ContentDetail,
-    config: UserConfig,
+    _config: UserConfig,
   ): Promise<Stream[]> {
     const { title, type, year, season, episode, altTitle } = content;
     try {
@@ -324,41 +323,28 @@ export class KissbaeScraper extends BaseProvider {
       const resolved = await this.resolveVidbolt(embedUrl);
       if (!resolved?.sources?.length) return [];
 
-      const settled = await Promise.allSettled(
-        resolved.sources.map(async (source) => {
-          const info = config.info
-            ? await probeStreamInfo(source.url)
-            : undefined;
-          const formatTitle = formatStreamTitle(
-            title,
-            year,
-            type === "movie" ? undefined : season,
-            episode,
-            info,
-          );
-          const stream: Stream = {
-            url: source.url,
-            name: this.displayName,
-            description: [
-              formatTitle,
-              `${resolved.server} | ${source.quality ?? "auto"}${source.language ? ` | ${source.language}` : ""}`,
-            ].join("\n"),
-            behaviorHints: {
-              notWebReady: true,
-              bingeGroup: `${this.name}-${resolved.server}`,
-              filename: `${formatTitle}-${this.name}`,
-            },
-          };
-          return stream;
-        }),
-      );
-      if (settled.some((result) => result.status === "rejected"))
-        markIncomplete();
-      const streams = settled
-        .filter(
-          (r): r is PromiseFulfilledResult<Stream> => r.status === "fulfilled",
-        )
-        .map((r) => r.value);
+      const streams = resolved.sources.map((source) => {
+        const formatTitle = formatStreamTitle(
+          title,
+          year,
+          type === "movie" ? undefined : season,
+          episode,
+        );
+        const stream: Stream = {
+          url: source.url,
+          name: this.displayName,
+          description: [
+            formatTitle,
+            `${resolved.server} | ${source.quality ?? "auto"}${source.language ? ` | ${source.language}` : ""}`,
+          ].join("\n"),
+          behaviorHints: {
+            notWebReady: true,
+            bingeGroup: `${this.name}-${resolved.server}`,
+            filename: `${formatTitle}-${this.name}`,
+          },
+        };
+        return stream;
+      });
 
       return streams;
     } catch (error) {

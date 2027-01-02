@@ -16,7 +16,6 @@ import { handleProviderError } from "../utils/error.js";
 import { formatStreamTitle, safeParseYear } from "../utils/format.js";
 import { urlExpiry } from "../utils/url-validation.js";
 import { limitValidity } from "../utils/operation.js";
-import { probeStreamInfo } from "../utils/info.js";
 import { ContentDetail } from "./meta.js";
 import { BaseProvider } from "./provider.js";
 
@@ -199,7 +198,7 @@ export class IDramaScraper extends BaseProvider {
 
   async getStreams(
     content: ContentDetail,
-    config: UserConfig,
+    _config: UserConfig,
   ): Promise<Stream[]> {
     const { title, year, season, episode } = content;
     const postId = content.idramaId || content.id;
@@ -211,8 +210,7 @@ export class IDramaScraper extends BaseProvider {
       const url = episode ? detail.urls[episode - 1] : detail.urls[0];
       if (!url) return [];
 
-      const info = config.info ? await probeStreamInfo(url) : undefined;
-      const formatTitle = formatStreamTitle(title, year, season, episode, info);
+      const formatTitle = formatStreamTitle(title, year, season, episode);
       this.logger.log(`Stream Url | ${url}`);
       const streams: Stream[] = [
         {

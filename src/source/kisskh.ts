@@ -16,6 +16,10 @@ import { Prefix, UserConfig } from "../lib/manifest.js";
 import ProviderService from "../service/provider/provider-service.js";
 import StreamService from "../service/resource/stream-service.js";
 import SubtitleService from "../service/resource/subtitle-service.js";
+import {
+  checkLink,
+  markStreamVerified,
+} from "../service/resource/validate-link.js";
 import { axiosGet } from "../utils/axios.js";
 import { TTL_MS } from "../utils/cache.js";
 import { buildCatalogPage } from "../service/provider/catalog.js";
@@ -39,7 +43,11 @@ import { applyStreamInfoToRow, probeStreamInfo } from "../utils/info.js";
 import { CountryCode, iso639FromCountryCode } from "../utils/language.js";
 import { sanitizeUrl } from "../utils/logger.js";
 import { createSingleflight } from "../utils/concurrency.js";
-import { confirmedMiss, recordFailure } from "../utils/operation.js";
+import {
+  confirmedMiss,
+  markIncomplete,
+  recordFailure,
+} from "../utils/operation.js";
 import {
   isSafePublicUrl,
   matchesHost,
@@ -529,20 +537,33 @@ export class KissKHScraperr extends BaseProvider {
     const url = this._fixUrl(stream.Video);
     if (matchesHost(url, TICKCOUNTER_HOST)) return [];
 
-    const info = config.info ? await probeStreamInfo(url) : undefined;
+    const checked = await checkLink(url, undefined, {
+      fullPlaylist: config.info,
+    });
+    if (checked.status !== "ok") {
+      if (checked.status === "error") markIncomplete();
+      return [];
+    }
+
+    const info = config.info
+      ? await probeStreamInfo(url, undefined, checked.media)
+      : undefined;
 
     const formatTitle = formatStreamTitle(title, year, season, episode, info);
     const streamDatas: Stream[] = [
-      {
-        url,
-        name: this.displayName,
-        description: formatTitle,
-        behaviorHints: {
-          notWebReady: true,
-          bingeGroup: `${this.displayName}`,
-          filename: `${formatTitle}-${this.name}`,
+      markStreamVerified(
+        {
+          url,
+          name: this.displayName,
+          description: formatTitle,
+          behaviorHints: {
+            notWebReady: true,
+            bingeGroup: `${this.displayName}`,
+            filename: `${formatTitle}-${this.name}`,
+          },
         },
-      },
+        { skipProbe: true },
+      ),
     ];
     if (ENV.DATABASE_ENABLED) {
       const streamRow: StreamInsert = {
